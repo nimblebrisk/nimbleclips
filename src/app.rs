@@ -1112,11 +1112,9 @@ impl NimbleClipsApp {
     }
 
     fn settings_nvenc(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
-        // Only worth showing where there is an NVIDIA encoder to tune.
-        let nvidia = sys.is_some_and(|s| s.codecs.iter().any(|c| c.label.contains("NVIDIA")));
-        #[cfg(target_os = "linux")]
-        let nvidia = nvidia || crate::recorder::gsr::is_nvidia();
-        if !nvidia {
+        // Only worth showing where there is an NVIDIA encoder to tune. This runs on every
+        // redraw, so it must only read what was gathered in the background.
+        if !sys.is_some_and(|s| s.nvidia) {
             return;
         }
         let c = &mut self.cfg;

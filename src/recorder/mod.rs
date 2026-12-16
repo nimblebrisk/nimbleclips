@@ -100,6 +100,8 @@ pub struct SysInfo {
     pub captures: Vec<Choice>,
     pub outputs: Vec<Choice>,
     pub inputs: Vec<Choice>,
+    /// Whether there is an NVIDIA encoder to tune.
+    pub nvidia: bool,
     /// Apps playing sound, or None if apps can't have separate tracks here.
     pub apps: Option<Vec<String>>,
 }
@@ -119,10 +121,12 @@ pub fn gather(cfg: &Config) -> SysInfo {
             info.captures = gsr::captures();
             (info.outputs, info.inputs) = gsr::audio_devices();
             info.apps = Some(gsr::audio_apps());
+            info.nvidia = gsr::is_nvidia();
         }
         _ if info.ffmpeg_found => {
             info.codecs = ffmpeg::encoders().iter().map(|e| Choice::new(e.clone(), ffmpeg::encoder_label(e))).collect();
             info.captures = ffmpeg::captures();
+            info.nvidia = ffmpeg::encoders().iter().any(|e| e.ends_with("_nvenc"));
             (info.outputs, info.inputs) = ffmpeg::audio_devices();
             #[cfg(windows)]
             {
