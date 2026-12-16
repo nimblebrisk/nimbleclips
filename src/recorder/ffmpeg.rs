@@ -8,7 +8,6 @@
 //! Linux X11: x11grab plus PulseAudio/PipeWire sources.
 
 use super::{Choice, Recorder, tracks};
-#[cfg(windows)]
 use crate::config::WindowsCapture;
 use crate::config::{AudioCodec, Config, Container, RateControl};
 use crate::util::{self, Tail};
@@ -111,6 +110,21 @@ fn resolve_encoder(codec: &str) -> Result<String> {
         }
     }
     bail!("no usable video encoder found in ffmpeg")
+}
+
+/// Encoder setups to try in turn until one starts, as (encoder, copy frames to memory).
+/// `gpu_frames`: the screen capture hands over frames that are still on the GPU.
+fn attempts(enc: &str, auto: bool, gpu_frames: bool, has_x264: bool) -> Vec<(String, bool)> {
+    let mut list = vec![(enc.to_string(), false)];
+    // Some AMD and Intel encoders pass the startup test but reject captured GPU frames.
+    if gpu_frames && (enc.ends_with("_amf") || enc.ends_with("_qsv")) {
+        list.push((enc.to_string(), true));
+    }
+    // Better to record on the CPU than not at all, unless the user picked the codec.
+    if auto && has_x264 && enc != "libx264" {
+        list.push(("libx264".to_string(), false));
+    }
+    list
 }
 
 fn encoder_args(enc: &str, cfg: &Config) -> Vec<String> {
@@ -313,6 +327,31 @@ fn segments(dir: &Path) -> Vec<(u64, PathBuf)> {
 impl FfmpegRec {
     pub fn start(cfg: &Config, staging: &Path) -> Result<FfmpegRec> {
         let enc = resolve_encoder(&cfg.codec)?;
+        let auto = cfg.codec.is_empty() || cfg.codec == "auto";
+        let gpu_frames = cfg!(windows) && matches!(cfg.windows_capture, WindowsCapture::Ddagrab);
+        let has_x264 = encoders().iter().any(|e| e == "libx264");
+        let mut failures: Vec<String> = Vec::new();
+        for (enc, copy_frames) in attempts(&enc, auto, gpu_frames, has_x264) {
+            match Self::launch(cfg, staging, &enc, copy_frames) {
+                Ok(rec) => {
+                    // Keep the reasons in the log, to explain why this setup is in use.
+                    let mut tail = rec.tail.lock().unwrap();
+                    for f in &failures {
+                        tail.push_back(format!("an earlier encoder setup failed: {f}"));
+                    }
+                    if copy_frames {
+                        tail.push_back(format!("{enc}: copying captured frames through system memory"));
+                    }
+                    drop(tail);
+                    return Ok(rec);
+                }
+                Err(e) => failures.push(format!("{e:#}")),
+            }
+        }
+        bail!("{}", failures.join("\n"))
+    }
+
+    fn launch(cfg: &Config, staging: &Path, enc: &str, copy_frames: bool) -> Result<FfmpegRec> {
         let dir = util::buffer_dir(cfg.buffer_in_ram);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
@@ -405,7 +444,7 @@ impl FfmpegRec {
         // NVENC can't take Desktop Duplication frames directly, so they are copied to system
         // memory first (one BGRA copy per frame, which is cheap next to encoding). QSV and AMF
         // can read them on the GPU.
-        let needs_download = software_enc || limit.is_some() || enc.ends_with("_nvenc");
+        let needs_download = copy_frames || software_enc || limit.is_some() || enc.ends_with("_nvenc");
         if gpu_frames && needs_download {
             chain.extend(["hwdownload".into(), "format=bgra".into()]);
             gpu_frames = false;
@@ -433,7 +472,7 @@ impl FfmpegRec {
         for m in &audio_maps {
             push(&mut args, &["-map", m]);
         }
-        args.extend(encoder_args(&enc, cfg));
+        args.extend(encoder_args(enc, cfg));
         if !audio_maps.is_empty() {
             args.extend(audio_args(cfg));
         }
@@ -497,7 +536,7 @@ impl FfmpegRec {
         let rec_start: Arc<Mutex<Option<u64>>> = Default::default();
         spawn_pruner(dir.clone(), rec_parts.clone(), cfg.buffer_seconds(), rec_start.clone(), stop.clone());
 
-        let desc = format!("ffmpeg · {} · {} fps · {} s buffer", encoder_label(&enc), cfg.fps, cfg.buffer_seconds());
+        let desc = format!("ffmpeg · {} · {} fps · {} s buffer", encoder_label(enc), cfg.fps, cfg.buffer_seconds());
         Ok(FfmpegRec {
             child,
             tail,
@@ -636,5 +675,25 @@ impl Recorder for FfmpegRec {
             self._audio = None;
         }
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attempts;
+
+    #[test]
+    fn encoder_fallbacks() {
+        let list = |enc, auto, gpu| {
+            attempts(enc, auto, gpu, true)
+                .into_iter()
+                .map(|(e, copy)| format!("{e}{}", if copy { "+copy" } else { "" }))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list("h264_amf", true, true), ["h264_amf", "h264_amf+copy", "libx264"]);
+        assert_eq!(list("hevc_qsv", false, true), ["hevc_qsv", "hevc_qsv+copy"]);
+        assert_eq!(list("h264_amf", false, false), ["h264_amf"]);
+        assert_eq!(list("h264_nvenc", true, true), ["h264_nvenc", "libx264"]);
+        assert_eq!(list("libx264", true, true), ["libx264"]);
     }
 }
