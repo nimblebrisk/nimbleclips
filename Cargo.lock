@@ -1578,6 +1578,7 @@ dependencies = [
  "serde_json",
  "toml",
  "windows",
+ "windows-core",
  "windows-sys 0.101.0",
  "zbus",
 ]
