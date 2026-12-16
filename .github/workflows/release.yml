@@ -37,7 +37,7 @@ jobs:
           echo "Needs $newest"
           [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
           mkdir dist
-          cp target/release/nimbleclips README.md packaging/linux/install.sh packaging/linux/*.desktop dist/
+          cp target/release/nimbleclips README.md LICENSE packaging/linux/install.sh packaging/linux/*.desktop dist/
           tar czf nimbleclips-linux-x86_64.tar.gz -C dist .
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -52,6 +52,7 @@ jobs:
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
           New-Item -ItemType Directory dist-windows | Out-Null
           Copy-Item target/release/nimbleclips.exe, README.md dist-windows
+          Copy-Item LICENSE dist-windows/LICENSE.txt
           Copy-Item "ffmpeg/$env:FFMPEG/bin/ffmpeg.exe" dist-windows
           # ffmpeg is GPL: ship its license and the notes pointing to its source code.
           Copy-Item "ffmpeg/$env:FFMPEG/LICENSE" dist-windows/ffmpeg-LICENSE.txt

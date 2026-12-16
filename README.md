@@ -133,3 +133,9 @@ Windows binaries and attach them to a release.
   or run the game in borderless windowed mode.
 - **Choppy clips:** lower the frame rate or resolution, or pick a GPU encoder
   instead of a CPU one.
+
+## License
+
+NimbleClips is free software under the [GNU General Public License, version 3](LICENSE)
+(GPL-3.0-only). It comes with no warranty. The Windows downloads also include
+[ffmpeg](https://ffmpeg.org), under its own GPL license (see `ffmpeg-LICENSE.txt`).

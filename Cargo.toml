@@ -3,7 +3,8 @@ name = "nimbleclips"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Lightweight replay-buffer NimbleClips for games and the desktop"
+description = "Lightweight replay-buffer clipper for games and the desktop"
+license = "GPL-3.0-only"
 
 [dependencies]
 anyhow = "1.0.105"
