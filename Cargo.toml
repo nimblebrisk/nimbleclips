@@ -39,7 +39,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
 ] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
 
 [profile.release]
 opt-level = 3

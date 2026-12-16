@@ -83,6 +83,12 @@ jobs:
             if ($encoders -notmatch $e) { throw "bundled ffmpeg lacks $e" }
           }
           if ((& "$app\ffmpeg.exe" -hide_banner -filters | Out-String) -notmatch 'ddagrab') { throw 'bundled ffmpeg lacks ddagrab' }
+          if ((& "$app\ffmpeg.exe" -hide_banner -filters | Out-String) -notmatch 'gfxcapture') { throw 'bundled ffmpeg lacks gfxcapture' }
+          # The build machine has no real GPU, so this only reports whether window capture ran.
+          $src = 'gfxcapture=monitor_idx=0:max_framerate=60:capture_cursor=1:width=1280:height=720:resize_mode=scale_aspect'
+          & "$app\ffmpeg.exe" -hide_banner -loglevel warning -f lavfi -i $src -t 2 -vf 'hwdownload,format=bgra,format=yuv420p' -c:v libx264 -fps_mode cfr -r 60 -y capture-test.mp4
+          Write-Host "window capture test exit code: $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
           Start-Process "$app\unins000.exe" -ArgumentList $quiet -Wait
           Start-Sleep 5
           if (Test-Path "$app\nimbleclips.exe") { throw 'uninstall left the app behind' }

@@ -38,18 +38,15 @@ fn pick(class: &str, title: &str) -> Option<String> {
     }
 }
 
+/// File name of the program a window belongs to, e.g. "cs2.exe".
 #[cfg(windows)]
-fn detect() -> Option<String> {
+pub fn exe_of(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -64,9 +61,20 @@ fn detect() -> Option<String> {
             return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let stem = std::path::Path::new(&path).file_stem()?.to_string_lossy().to_string();
-        (!stem.eq_ignore_ascii_case("explorer")).then_some(stem)
+        Some(std::path::Path::new(&path).file_name()?.to_string_lossy().into_owned())
     }
+}
+
+#[cfg(windows)]
+fn detect() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let exe = exe_of(hwnd)?;
+    let stem = std::path::Path::new(&exe).file_stem()?.to_string_lossy().into_owned();
+    (!stem.eq_ignore_ascii_case("explorer")).then_some(stem)
 }
 
 #[cfg(not(windows))]

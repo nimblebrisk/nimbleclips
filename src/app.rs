@@ -1030,11 +1030,25 @@ impl NimbleClipsApp {
     }
 
     fn settings_capture(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
+        let mut refresh = false;
         let c = &mut self.cfg;
         theme::section(ui, "Picture", |ui| {
-            theme::row(ui, "Capture", "Which screen to record", |ui| {
+            let hint = if cfg!(windows) { "A whole screen, or only your game" } else { "Which screen to record" };
+            theme::row(ui, "Capture", hint, |ui| {
                 choice_combo(ui, "capture", &mut c.capture_source, sys.map(|s| s.captures.as_slice()));
+                if cfg!(windows) {
+                    refresh |= ui.button("Refresh").on_hover_text("Look for newly opened games").clicked();
+                }
             });
+            if cfg!(windows) && crate::recorder::game::is_game_source(&c.capture_source) {
+                ui.label(
+                    RichText::new(
+                        "Nothing is recorded until the game is open. For a windowed game, open it, press Refresh and pick it by name.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+            }
             theme::divider(ui);
             theme::row(ui, "Resolution", "Lower makes smaller files", |ui| {
                 egui::ComboBox::from_id_salt("res").selected_text(c.resolution.label()).show_ui(ui, |ui| {
@@ -1098,7 +1112,7 @@ impl NimbleClipsApp {
             if let Some(err) = sys.and_then(|s| s.backend_error.as_ref()) {
                 ui.colored_label(RED, err);
             }
-            if cfg!(windows) {
+            if cfg!(windows) && !crate::recorder::game::is_game_source(&c.capture_source) {
                 theme::divider(ui);
                 theme::row(ui, "Capture method", "Try GDI if clips come out black", |ui| {
                     theme::segmented(
@@ -1109,6 +1123,9 @@ impl NimbleClipsApp {
                 });
             }
         });
+        if refresh {
+            self.refresh_sysinfo();
+        }
     }
 
     fn settings_nvenc(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {

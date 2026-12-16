@@ -7,6 +7,9 @@
 //! are captured with WASAPI by us and piped to ffmpeg's stdin.
 //! Linux X11: x11grab plus PulseAudio/PipeWire sources.
 
+#[cfg(windows)]
+use super::game;
+use super::game::Target;
 use super::{Choice, Recorder, tracks};
 use crate::config::WindowsCapture;
 use crate::config::{AudioCodec, Config, Container, RateControl};
@@ -112,19 +115,64 @@ fn resolve_encoder(codec: &str) -> Result<String> {
     bail!("no usable video encoder found in ffmpeg")
 }
 
-/// Encoder setups to try in turn until one starts, as (encoder, copy frames to memory).
-/// `gpu_frames`: the screen capture hands over frames that are still on the GPU.
-fn attempts(enc: &str, auto: bool, gpu_frames: bool, has_x264: bool) -> Vec<(String, bool)> {
-    let mut list = vec![(enc.to_string(), false)];
-    // Some AMD and Intel encoders pass the startup test but reject captured GPU frames.
-    if gpu_frames && (enc.ends_with("_amf") || enc.ends_with("_qsv")) {
-        list.push((enc.to_string(), true));
+/// How the picture is read off the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grab {
+    /// Desktop Duplication: a whole display, frames stay on the GPU.
+    Dda,
+    /// Windows.Graphics.Capture: a display or one window, resized on the GPU.
+    Wgc,
+    /// GDI or X11: frames arrive in system memory.
+    Cpu,
+}
+
+/// Encoder setups to try in turn until one starts, as (encoder, grab, copy frames to
+/// memory). `grabs` is in order of preference.
+fn attempts(enc: &str, auto: bool, grabs: &[Grab], has_x264: bool) -> Vec<(String, Grab, bool)> {
+    let first = grabs[0];
+    let hardware = ["_nvenc", "_amf", "_qsv"].iter().any(|s| enc.ends_with(s));
+    let mut list = Vec::new();
+    if hardware && first != Grab::Cpu {
+        // Leaving frames on the GPU costs the game the least. Some drivers reject them,
+        // so copying them out is the next best.
+        list.extend(grabs.iter().map(|&g| (enc.to_string(), g, false)));
+        list.push((enc.to_string(), first, true));
+    } else {
+        list.extend(grabs.iter().map(|&g| (enc.to_string(), g, false)));
     }
     // Better to record on the CPU than not at all, unless the user picked the codec.
     if auto && has_x264 && enc != "libx264" {
-        list.push(("libx264".to_string(), false));
+        list.extend(grabs.iter().map(|&g| ("libx264".to_string(), g, false)));
     }
     list
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Size to record a `width`x`height` source at, within `limit`. Encoders need even numbers.
+fn output_size((width, height): (u32, u32), limit: Option<(u32, u32)>) -> (u32, u32) {
+    let scale = limit.map_or(1.0, |(w, h)| (w as f64 / width as f64).min(h as f64 / height as f64).min(1.0));
+    let even = |v: u32| ((v as f64 * scale).round() as u32 & !1).max(2);
+    (even(width), even(height))
+}
+
+/// The gfxcapture source for a game window, or else for a display.
+#[cfg(windows)]
+fn wgc_source(cfg: &Config, target: Option<&Target>) -> String {
+    let cursor = u8::from(cfg.record_cursor);
+    let (what, size) = match target {
+        Some(t) => (format!("hwnd={}", t.id), Some((t.width, t.height))),
+        None if cfg.capture_source.is_empty() || cfg.capture_source == "0" => {
+            let (handle, size) = super::game::window::primary_monitor();
+            (format!("hmonitor={handle}"), size)
+        }
+        // Another display's size isn't known here, so it is left alone.
+        None => (format!("monitor_idx={}", cfg.capture_source), None),
+    };
+    let size = size.map_or(String::new(), |s| {
+        let (w, h) = output_size(s, cfg.resolution.limit());
+        format!(":width={w}:height={h}:resize_mode=scale_aspect")
+    });
+    format!("gfxcapture={what}:max_framerate={}:capture_cursor={cursor}{size}", cfg.fps)
 }
 
 fn encoder_args(enc: &str, cfg: &Config) -> Vec<String> {
@@ -158,6 +206,7 @@ fn encoder_args(enc: &str, cfg: &Config) -> Vec<String> {
             }
         }
         "amf" => {
+            push(&["-quality", "speed"]);
             if quality {
                 let v = ["28", "24", "21", "18"][q];
                 push(&["-rc", "cqp", "-qp_i", v, "-qp_p", v]);
@@ -252,6 +301,10 @@ pub fn captures() -> Vec<Choice> {
         for i in 0..4 {
             v.push(Choice::new(i.to_string(), format!("Display {}", i + 1)));
         }
+        v.push(Choice::new(game::AUTO, "Open game only (detected when fullscreen)"));
+        for exe in game::window::open_programs() {
+            v.push(Choice::new(format!("{}{exe}", game::APP), format!("Only {exe}")));
+        }
         v
     }
     #[cfg(not(windows))]
@@ -304,6 +357,8 @@ pub struct FfmpegRec {
     stop: Arc<AtomicBool>,
     container: Container,
     desc: String,
+    /// The program being captured, when recording one window.
+    pub game: Option<String>,
     #[cfg(windows)]
     _audio: Option<super::wasapi::AudioPipe>,
 }
@@ -325,19 +380,29 @@ fn segments(dir: &Path) -> Vec<(u64, PathBuf)> {
 }
 
 impl FfmpegRec {
-    pub fn start(cfg: &Config, staging: &Path) -> Result<FfmpegRec> {
+    /// `target`: record this window instead of a display.
+    pub fn start(cfg: &Config, staging: &Path, target: Option<&Target>) -> Result<FfmpegRec> {
         let enc = resolve_encoder(&cfg.codec)?;
         let auto = cfg.codec.is_empty() || cfg.codec == "auto";
-        let gpu_frames = cfg!(windows) && matches!(cfg.windows_capture, WindowsCapture::Ddagrab);
+        let grabs: &[Grab] = if target.is_some() {
+            &[Grab::Wgc]
+        } else if !cfg!(windows) || matches!(cfg.windows_capture, WindowsCapture::Gdigrab) {
+            &[Grab::Cpu]
+        } else if cfg.resolution.limit().is_some() {
+            // Only this one can resize without copying the picture to the CPU.
+            &[Grab::Wgc, Grab::Dda]
+        } else {
+            &[Grab::Dda, Grab::Wgc]
+        };
         let has_x264 = encoders().iter().any(|e| e == "libx264");
         let mut failures: Vec<String> = Vec::new();
-        for (enc, copy_frames) in attempts(&enc, auto, gpu_frames, has_x264) {
-            match Self::launch(cfg, staging, &enc, copy_frames) {
+        for (enc, grab, copy_frames) in attempts(&enc, auto, grabs, has_x264) {
+            match Self::launch(cfg, staging, &enc, grab, copy_frames, target) {
                 Ok(rec) => {
                     // Keep the reasons in the log, to explain why this setup is in use.
                     let mut tail = rec.tail.lock().unwrap();
                     for f in &failures {
-                        tail.push_back(format!("an earlier encoder setup failed: {f}"));
+                        tail.push_back(format!("an earlier capture setup failed: {f}"));
                     }
                     if copy_frames {
                         tail.push_back(format!("{enc}: copying captured frames through system memory"));
@@ -351,7 +416,14 @@ impl FfmpegRec {
         bail!("{}", failures.join("\n"))
     }
 
-    fn launch(cfg: &Config, staging: &Path, enc: &str, copy_frames: bool) -> Result<FfmpegRec> {
+    fn launch(
+        cfg: &Config,
+        staging: &Path,
+        enc: &str,
+        grab: Grab,
+        copy_frames: bool,
+        target: Option<&Target>,
+    ) -> Result<FfmpegRec> {
         let dir = util::buffer_dir(cfg.buffer_in_ram);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
@@ -368,18 +440,17 @@ impl FfmpegRec {
         }
 
         // ---- video input
-        #[allow(unused_mut)]
-        let mut gpu_frames = false;
+        let gpu_frames = grab != Grab::Cpu;
         #[cfg(windows)]
         {
             let idx = if cfg.capture_source.is_empty() { "0" } else { cfg.capture_source.as_str() };
-            match cfg.windows_capture {
-                WindowsCapture::Ddagrab => {
-                    gpu_frames = true;
+            match grab {
+                Grab::Dda => {
                     let src = format!("ddagrab=output_idx={idx}:framerate={fps}:draw_mouse={cursor}");
                     push(&mut args, &["-f", "lavfi", "-i", &src]);
                 }
-                WindowsCapture::Gdigrab => {
+                Grab::Wgc => push(&mut args, &["-f", "lavfi", "-i", &wgc_source(cfg, target)]),
+                Grab::Cpu => {
                     push(&mut args, &["-f", "gdigrab", "-framerate", &fps, "-draw_mouse", cursor, "-i", "desktop"]);
                 }
             }
@@ -439,13 +510,11 @@ impl FfmpegRec {
 
         // ---- video filter chain
         let software_enc = enc.starts_with("lib");
-        let limit = cfg.resolution.limit();
+        // gfxcapture has already resized the picture.
+        let limit = cfg.resolution.limit().filter(|_| grab != Grab::Wgc);
         let mut chain: Vec<String> = Vec::new();
-        // NVENC can't take Desktop Duplication frames directly, so they are copied to system
-        // memory first (one BGRA copy per frame, which is cheap next to encoding). QSV and AMF
-        // can read them on the GPU.
-        let needs_download = copy_frames || software_enc || limit.is_some() || enc.ends_with("_nvenc");
-        if gpu_frames && needs_download {
+        let mut gpu_frames = gpu_frames;
+        if gpu_frames && (copy_frames || software_enc || limit.is_some()) {
             chain.extend(["hwdownload".into(), "format=bgra".into()]);
             gpu_frames = false;
         }
@@ -473,6 +542,10 @@ impl FfmpegRec {
             push(&mut args, &["-map", m]);
         }
         args.extend(encoder_args(enc, cfg));
+        if grab == Grab::Wgc {
+            // It delivers frames as the window changes; keep the file at a steady rate.
+            push(&mut args, &["-fps_mode", "cfr", "-r", &fps]);
+        }
         if !audio_maps.is_empty() {
             args.extend(audio_args(cfg));
         }
@@ -546,6 +619,7 @@ impl FfmpegRec {
             stop,
             container: cfg.container,
             desc,
+            game: target.map(|t| t.name.clone()),
             #[cfg(windows)]
             _audio: audio,
         })
@@ -610,6 +684,19 @@ fn spawn_pruner(
     });
 }
 
+impl FfmpegRec {
+    /// Stop capturing but keep what is buffered, so it can still be saved.
+    pub fn halt(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Kill ffmpeg first so a blocked audio write fails and the audio thread can exit.
+        util::kill_child(&mut self.child);
+        #[cfg(windows)]
+        {
+            self._audio = None;
+        }
+    }
+}
+
 impl Recorder for FfmpegRec {
     fn describe(&self) -> String {
         self.desc.clone()
@@ -667,33 +754,38 @@ impl Recorder for FfmpegRec {
     }
 
     fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Kill ffmpeg first so a blocked audio write fails and the audio thread can exit.
-        util::kill_child(&mut self.child);
-        #[cfg(windows)]
-        {
-            self._audio = None;
-        }
+        self.halt();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::attempts;
+    use super::{Grab, attempts, output_size};
 
     #[test]
     fn encoder_fallbacks() {
-        let list = |enc, auto, gpu| {
-            attempts(enc, auto, gpu, true)
+        let list = |enc, auto, grabs: &[Grab]| {
+            attempts(enc, auto, grabs, true)
                 .into_iter()
-                .map(|(e, copy)| format!("{e}{}", if copy { "+copy" } else { "" }))
+                .map(|(e, g, copy)| format!("{e} {g:?}{}", if copy { " copy" } else { "" }))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(list("h264_amf", true, true), ["h264_amf", "h264_amf+copy", "libx264"]);
-        assert_eq!(list("hevc_qsv", false, true), ["hevc_qsv", "hevc_qsv+copy"]);
-        assert_eq!(list("h264_amf", false, false), ["h264_amf"]);
-        assert_eq!(list("h264_nvenc", true, true), ["h264_nvenc", "libx264"]);
-        assert_eq!(list("libx264", true, true), ["libx264"]);
+        use Grab::{Cpu, Dda, Wgc};
+        assert_eq!(
+            list("h264_amf", true, &[Dda, Wgc]),
+            ["h264_amf Dda", "h264_amf Wgc", "h264_amf Dda copy", "libx264 Dda", "libx264 Wgc"]
+        );
+        assert_eq!(list("h264_nvenc", false, &[Wgc]), ["h264_nvenc Wgc", "h264_nvenc Wgc copy"]);
+        assert_eq!(list("h264_amf", false, &[Cpu]), ["h264_amf Cpu"]);
+        assert_eq!(list("libx264", true, &[Wgc]), ["libx264 Wgc"]);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(output_size((2560, 1440), Some((1920, 1080))), (1920, 1080));
+        assert_eq!(output_size((1281, 721), None), (1280, 720));
+        assert_eq!(output_size((800, 600), Some((1920, 1080))), (800, 600));
+        assert_eq!(output_size((3440, 1440), Some((1920, 1080))), (1920, 804));
     }
 }

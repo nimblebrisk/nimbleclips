@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 pub mod ffmpeg;
+pub mod game;
 #[cfg(target_os = "linux")]
 pub mod gsr;
 pub mod tracks;
@@ -25,6 +26,10 @@ pub trait Recorder: Send {
     /// Err if the capture process has died.
     fn health(&mut self) -> Result<()>;
     fn log_tail(&self) -> String;
+    /// The game being recorded, if only its window is.
+    fn game(&self) -> Option<String> {
+        None
+    }
     fn shutdown(&mut self);
 }
 
@@ -72,7 +77,10 @@ pub fn start(cfg: &Config, staging: &Path) -> Result<Box<dyn Recorder>> {
             if !util::has_tool("ffmpeg", "-version") {
                 bail!("ffmpeg was not found. {}", crate::diag::ffmpeg_fix());
             }
-            Ok(Box::new(ffmpeg::FfmpegRec::start(cfg, staging)?))
+            if cfg!(windows) && game::is_game_source(&cfg.capture_source) {
+                return Ok(Box::new(game::GameRec::new(cfg, staging)));
+            }
+            Ok(Box::new(ffmpeg::FfmpegRec::start(cfg, staging, None)?))
         }
     }
 }

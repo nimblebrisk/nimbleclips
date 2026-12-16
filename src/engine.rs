@@ -239,7 +239,19 @@ impl Engine {
     fn tick(&mut self) {
         if let Some(rec) = &mut self.rec {
             *self.shared.backend_log.lock().unwrap() = rec.log_tail();
-            if let Err(e) = rec.health() {
+            let health = rec.health();
+            // Game capture changes what it says as games open and close.
+            let desc = rec.describe();
+            let changed = {
+                let mut status = self.shared.status.lock().unwrap();
+                let changed = status.description != desc;
+                status.description.clone_from(&desc);
+                changed
+            };
+            if changed {
+                self.shared.log(desc);
+            }
+            if let Err(e) = health {
                 let msg = format!("{e:#}");
                 self.rec = None;
                 self.shared.set_status(|s| {
@@ -271,9 +283,9 @@ impl Engine {
     fn save_clip(&mut self, secs: u32) {
         let cfg = self.shared.config();
         let secs = if secs == 0 { cfg.clip_seconds } else { secs };
-        let game = appinfo::focused_app();
         let staging = Self::staging(&cfg);
         let Some(rec) = self.require() else { return };
+        let game = rec.game().unwrap_or_else(appinfo::focused_app);
         let t = Instant::now();
         match rec.save_clip(secs, &staging) {
             Ok(raw) => {
@@ -291,9 +303,9 @@ impl Engine {
 
     fn screenshot(&mut self) {
         let cfg = self.shared.config();
-        let game = appinfo::focused_app();
         let staging = Self::staging(&cfg);
         let Some(rec) = self.require() else { return };
+        let game = rec.game().unwrap_or_else(appinfo::focused_app);
         match rec.screenshot(&staging) {
             Ok(raw) => {
                 if let Err(e) = library::finalize(&self.shared, &raw, MediaKind::Screenshot, game) {
@@ -308,8 +320,8 @@ impl Engine {
         let cfg = self.shared.config();
         let staging = Self::staging(&cfg);
         let recording = self.shared.status.lock().unwrap().recording_since.is_some();
-        let game = appinfo::focused_app();
         let Some(rec) = self.require() else { return };
+        let game = rec.game().unwrap_or_else(appinfo::focused_app);
         if recording {
             let r = rec.stop_recording(&staging);
             self.shared.set_status(|s| s.recording_since = None);
