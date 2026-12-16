@@ -55,8 +55,12 @@ impl Desktop {
             Desktop::Niri => "Paste inside the binds { } block of your niri config (~/.config/niri/config.kdl).",
             Desktop::Hyprland => "Paste into ~/.config/hypr/hyprland.conf.",
             Desktop::Sway => "Paste into ~/.config/sway/config, then reload Sway.",
-            Desktop::Kde => "System Settings → Keyboard → Shortcuts → Add New → Command. Add each command with its key.",
-            Desktop::Gnome => "Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts. Add each command with its key.",
+            Desktop::Kde => {
+                "System Settings > Keyboard > Shortcuts > Add New > Command. Add each command with its key."
+            }
+            Desktop::Gnome => {
+                "Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts. Add each command with its key."
+            }
             Desktop::Other => "Add each command as a custom keyboard shortcut in your desktop's settings.",
         }
     }

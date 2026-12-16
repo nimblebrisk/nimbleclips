@@ -17,7 +17,8 @@ ACTION!=\"remove\", SUBSYSTEM==\"input\", KERNEL==\"event*\", ENV{ID_INPUT_KEYBO
 ACTION!=\"remove\", SUBSYSTEM==\"input\", KERNEL==\"event*\", ENV{ID_INPUT_MOUSE}==\"1\", TAG+=\"uaccess\"
 ";
 
-const APPLY: &str = "udevadm control --reload && udevadm trigger --subsystem-match=input --action=change && udevadm settle";
+const APPLY: &str =
+    "udevadm control --reload && udevadm trigger --subsystem-match=input --action=change && udevadm settle";
 
 pub fn is_granted_by_us() -> bool {
     Path::new(RULE_PATH).exists()

@@ -381,7 +381,7 @@ impl NimbleClipsApp {
             ui.colored_label(if *err { RED } else { GREEN }, msg.lines().next().unwrap_or(""));
         }
         if self.hotkeys.mode() == Mode::Unavailable {
-            ui.label(RichText::new("Global hotkeys unavailable. See Settings → Hotkeys.").weak().small());
+            ui.label(RichText::new("Global hotkeys unavailable. See Settings > Hotkeys.").weak().small());
         }
     }
 
@@ -954,10 +954,21 @@ impl NimbleClipsApp {
                 Level::Warn => ("Warning", Color32::YELLOW),
                 Level::Missing => ("Missing", RED),
             };
+            let (mut mark, mut color, mut detail) = (mark, color, c.detail.clone());
+            // Only the running app knows whether its hotkeys actually got set up.
+            if c.name == "Global hotkeys" {
+                (mark, color, detail) = match self.hotkeys.mode() {
+                    Mode::Portal => ("OK", GREEN, "provided by your desktop".into()),
+                    Mode::InputDevices => ("OK", GREEN, "reading keyboards directly".into()),
+                    Mode::Global => ("OK", GREEN, "registered with the system".into()),
+                    Mode::Starting => ("Waiting", Color32::YELLOW, "waiting for your desktop".into()),
+                    Mode::Unavailable => ("Warning", Color32::YELLOW, "not set up; see Hotkeys below".into()),
+                };
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(color, mark);
                 ui.label(RichText::new(c.name).strong());
-                ui.label(&c.detail);
+                ui.label(detail);
             });
             if let Some(fix) = &c.fix {
                 ui.horizontal_wrapped(|ui| {
@@ -1006,7 +1017,10 @@ impl NimbleClipsApp {
             ui.end_row();
 
             ui.label("");
-            ui.checkbox(&mut c.nvenc_spatial_aq, "Spatial adaptive quantization (slightly sharper, about 18% larger files)");
+            ui.checkbox(
+                &mut c.nvenc_spatial_aq,
+                "Spatial adaptive quantization (slightly sharper, about 18% larger files)",
+            );
             ui.end_row();
         });
     }
@@ -1187,7 +1201,8 @@ impl NimbleClipsApp {
     #[cfg(target_os = "linux")]
     fn change_access(&mut self, grant: bool) {
         self.access_busy.store(true, Ordering::SeqCst);
-        let (busy, result, ctx) = (self.access_busy.clone(), self.access_result.clone(), self.shared.ctx.get().cloned());
+        let (busy, result, ctx) =
+            (self.access_busy.clone(), self.access_result.clone(), self.shared.ctx.get().cloned());
         std::thread::spawn(move || {
             let r = if grant { crate::access::grant() } else { crate::access::revoke() };
             *result.lock().unwrap() = Some((grant, r.map_err(|e| format!("{e:#}"))));
@@ -1410,7 +1425,11 @@ impl eframe::App for NimbleClipsApp {
         }
         // Keep the recording timer and job progress moving.
         let status = self.shared.status.lock().unwrap().clone();
-        if self.hotkeys.mode() == Mode::Starting || status.recording_since.is_some() || status.starting || !self.toasts.is_empty() {
+        if self.hotkeys.mode() == Mode::Starting
+            || status.recording_since.is_some()
+            || status.starting
+            || !self.toasts.is_empty()
+        {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 

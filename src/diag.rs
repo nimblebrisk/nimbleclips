@@ -58,7 +58,8 @@ fn distro() -> Distro {
 
 pub fn ffmpeg_fix() -> String {
     if cfg!(windows) {
-        return "Run the NimbleClips setup file again (it includes ffmpeg), or put ffmpeg.exe next to nimbleclips.exe.".into();
+        return "Run the NimbleClips setup file again (it includes ffmpeg), or put ffmpeg.exe next to nimbleclips.exe."
+            .into();
     }
     match distro() {
         Distro::Arch => "sudo pacman -S ffmpeg",
@@ -134,7 +135,7 @@ pub fn run() -> Vec<Check> {
         check(
             "Global hotkeys",
             Level::Warn,
-            "Your desktop is asked for them when the app starts. If it can't, see Settings → Hotkeys.",
+            "Your desktop is asked for them when the app starts. If it can't, see Settings > Hotkeys.",
             None,
         )
     });

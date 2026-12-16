@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 use zbus::{Connection, Proxy};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 pub const APP_ID: &str = "io.github.nimblebrisk.nimbleclips";
 const DEST: &str = "org.freedesktop.portal.Desktop";
@@ -76,17 +76,22 @@ pub fn xkb_name(key: &str) -> Option<String> {
     )
 }
 
-/// Shortcut ids stay the same between runs, so the desktop remembers the user's keys.
+/// Desktops remember the key for each shortcut id and ignore later requests for another.
+/// So the id includes the requested key: it stays the same between runs (keeping a key the
+/// user changed in the desktop's settings) but is new when the key is changed here.
 pub fn wanted(bindings: &[(Hotkey, Action)]) -> Vec<Wanted> {
     let mut out: Vec<Wanted> = Vec::new();
     for (hk, action) in bindings {
         let Some(trigger) = trigger(hk) else { continue };
         let (base, description) = match *action {
             Action::SaveClip { seconds: 0 } => ("save-clip".to_string(), "Save clip".to_string()),
-            Action::SaveClip { seconds } => (format!("save-clip-{seconds}"), format!("Save last {}", fmt_secs(seconds))),
+            Action::SaveClip { seconds } => {
+                (format!("save-clip-{seconds}"), format!("Save last {}", fmt_secs(seconds)))
+            }
             Action::Screenshot => ("screenshot".into(), "Take screenshot".into()),
             Action::ToggleRecording => ("record".into(), "Start or stop recording".into()),
         };
+        let base = format!("{base}-{}", trigger.to_ascii_lowercase().replace('+', "-"));
         let mut id = base.clone();
         let mut n = 2;
         while out.iter().any(|w| w.id == id) {
@@ -146,6 +151,33 @@ pub fn ensure_desktop_entry() -> Result<Option<PathBuf>> {
 
 // ---------------------------------------------------------------- D-Bus
 
+/// Open a bus connection and tell the portal who we are.
+fn register() -> Result<Connection> {
+    // The desktop takes a moment to notice a desktop entry we only just wrote.
+    let mut tries = 20;
+    loop {
+        // Register must be the first portal call on a connection, so retries need a new one.
+        let (conn, result) = block_on(async {
+            let conn = Connection::session().await?;
+            let registry = proxy(&conn, PATH, "org.freedesktop.host.portal.Registry").await?;
+            let result: zbus::Result<()> = registry.call("Register", &(APP_ID, Dict::new())).await;
+            anyhow::Ok((conn, result))
+        })?;
+        let Err(e) = result else { return Ok(conn) };
+        let e = e.to_string();
+        if e.contains("App info not found") && tries > 0 {
+            tries -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
+        // Older portals don't have this interface and don't need it.
+        if !e.contains("UnknownMethod") && !e.contains("UnknownInterface") {
+            eprintln!("portal app registration: {e}");
+        }
+        return Ok(conn);
+    }
+}
+
 pub struct Portal {
     conn: Connection,
     /// Current session, and the action behind each shortcut id.
@@ -161,18 +193,7 @@ impl Portal {
     /// Connect, identify ourselves and start listening for shortcut presses.
     pub fn connect(tx: Sender<Cmd>, suspended: Arc<AtomicBool>) -> Result<Portal> {
         let current: Arc<Mutex<(String, HashMap<String, Action>)>> = Default::default();
-        let conn = block_on(async {
-            let conn = Connection::session().await?;
-            // Must be the first portal call on this connection. Older portals don't have it.
-            let registry = proxy(&conn, PATH, "org.freedesktop.host.portal.Registry").await?;
-            let registered: zbus::Result<()> = registry.call("Register", &(APP_ID, Dict::new())).await;
-            if let Err(e) = registered {
-                if !e.to_string().contains("UnknownMethod") && !e.to_string().contains("UnknownInterface") {
-                    eprintln!("portal app registration: {e}");
-                }
-            }
-            anyhow::Ok(conn)
-        })?;
+        let conn = register()?;
 
         let listen = conn.clone();
         let state = current.clone();
@@ -206,7 +227,13 @@ impl Portal {
     }
 
     /// Call a portal method that answers later through a Request object.
-    async fn request<B>(&self, shortcuts: &Proxy<'_>, method: &str, token: &str, body: &B) -> Result<HashMap<String, OwnedVariant>>
+    async fn request<B>(
+        &self,
+        shortcuts: &Proxy<'_>,
+        method: &str,
+        token: &str,
+        body: &B,
+    ) -> Result<HashMap<String, OwnedVariant>>
     where
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
@@ -240,8 +267,10 @@ impl Portal {
 
             let create = format!("nc_create_{n}");
             let session_token = format!("nc_session_{n}");
-            let options: Dict =
-                HashMap::from([("handle_token", Variant::from(create.as_str())), ("session_handle_token", Variant::from(session_token.as_str()))]);
+            let options: Dict = HashMap::from([
+                ("handle_token", Variant::from(create.as_str())),
+                ("session_handle_token", Variant::from(session_token.as_str())),
+            ]);
             let results = self.request(&shortcuts, "CreateSession", &create, &(options,)).await?;
             let session: String = results
                 .get("session_handle")
@@ -272,6 +301,8 @@ impl Portal {
                 .iter()
                 .filter_map(|(id, props)| {
                     let key = props.get("trigger_description")?.downcast_ref::<&str>().ok()?;
+                    // GNOME words it as "Press F8".
+                    let key = key.strip_prefix("Press ").unwrap_or(key);
                     let name = &wanted.iter().find(|w| &w.id == id)?.description;
                     (!key.is_empty()).then(|| format!("{name}: {key}"))
                 })
@@ -307,12 +338,12 @@ mod tests {
         let hk = |s: &str| Hotkey::parse(s).unwrap();
         let w = wanted(&[
             (hk("F8"), Action::SaveClip { seconds: 0 }),
-            (hk("F7"), Action::SaveClip { seconds: 0 }),
+            (hk("F8"), Action::SaveClip { seconds: 0 }),
             (hk("Shift+F8"), Action::SaveClip { seconds: 300 }),
             (hk("Mouse4"), Action::Screenshot),
         ]);
         let ids: Vec<&str> = w.iter().map(|w| w.id.as_str()).collect();
-        assert_eq!(ids, ["save-clip", "save-clip-2", "save-clip-300"]);
+        assert_eq!(ids, ["save-clip-f8", "save-clip-f8-2", "save-clip-300-shift-f8"]);
     }
 
     #[test]

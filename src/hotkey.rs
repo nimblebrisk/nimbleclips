@@ -225,8 +225,8 @@ fn run_portal(
         eprintln!("could not write the desktop entry: {e:#}");
     }
     let mut wanted = portal::wanted(&bindings.read().unwrap());
-    let result = portal::Portal::connect(tx.clone(), suspended.clone())
-        .and_then(|mut p| p.bind(&wanted).map(|keys| (p, keys)));
+    let result =
+        portal::Portal::connect(tx.clone(), suspended.clone()).and_then(|mut p| p.bind(&wanted).map(|keys| (p, keys)));
     let describe = |keys: Vec<String>| format!("Global hotkeys provided by your desktop. {}", keys.join(", "));
 
     match result {
@@ -522,12 +522,7 @@ mod input_devices {
         open: Mutex<HashSet<PathBuf>>,
     }
 
-    pub fn start(
-        bindings: Bindings,
-        suspended: Arc<AtomicBool>,
-        tx: Sender<Cmd>,
-        mouse_only: Arc<AtomicBool>,
-    ) -> bool {
+    pub fn start(bindings: Bindings, suspended: Arc<AtomicBool>, tx: Sender<Cmd>, mouse_only: Arc<AtomicBool>) -> bool {
         let devices: Vec<(PathBuf, Device)> = evdev::enumerate().filter(|(_, d)| relevant(d)).collect();
         if devices.is_empty() {
             return false;

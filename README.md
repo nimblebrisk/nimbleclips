@@ -93,7 +93,8 @@ NimbleClips tries these in order:
      means any program you run could read your key presses. The same page removes it.
 
 Mouse side buttons can't be portal shortcuts, so they need option 2 or keyboard access.
-With the portal, change keys in your desktop's shortcut settings if it keeps the old ones.
+With the portal, changing a key in NimbleClips asks your desktop again. Keys you change in the
+desktop's own shortcut settings are remembered.
 
 On X11 and Windows, hotkeys work out of the box.
 
