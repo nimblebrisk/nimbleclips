@@ -91,6 +91,11 @@ pub struct NimbleClipsApp {
     cfg: Config,
     sysinfo: Arc<Mutex<Option<SysInfo>>>,
     capture_bind: Option<usize>,
+    #[cfg(target_os = "linux")]
+    access_busy: Arc<AtomicBool>,
+    /// (was it a grant, outcome) of the last keyboard-access change.
+    #[cfg(target_os = "linux")]
+    access_result: Arc<Mutex<Option<(bool, Result<(), String>)>>>,
     toasts: Vec<(String, bool, Instant)>,
     first_frame: bool,
     start_minimized: bool,
@@ -108,7 +113,7 @@ impl NimbleClipsApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let cfg = shared.config();
         let hotkeys = Hotkeys::start(tx.clone(), &cfg.hotkeys);
-        shared.log(hotkeys.status.clone());
+        shared.log(hotkeys.status());
 
         // Thumbnail workers.
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel::<PathBuf>();
@@ -142,6 +147,10 @@ impl NimbleClipsApp {
             cfg,
             sysinfo: Default::default(),
             capture_bind: None,
+            #[cfg(target_os = "linux")]
+            access_busy: Default::default(),
+            #[cfg(target_os = "linux")]
+            access_result: Default::default(),
             toasts: Vec::new(),
             first_frame: true,
         };
@@ -206,6 +215,22 @@ impl NimbleClipsApp {
             && let Some(ed) = self.editor.as_mut().filter(|e| e.path == path)
         {
             ed.preview = Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let result = self.access_result.lock().unwrap().take();
+            match result {
+                Some((true, Ok(()))) => {
+                    if self.hotkeys.retry_input() {
+                        self.toast("Global hotkeys are working now", false);
+                    } else {
+                        self.toast("Access was added. Log out and back in to finish.", false);
+                    }
+                }
+                Some((false, Ok(()))) => self.toast("Keyboard access removed. It ends fully when you log out.", false),
+                Some((_, Err(e))) => self.toast(e, true),
+                None => {}
+            }
         }
         self.toasts.retain(|(_, err, t)| t.elapsed() < Duration::from_secs(if *err { 10 } else { 4 }));
     }
@@ -355,7 +380,7 @@ impl NimbleClipsApp {
         for (msg, err, _) in &self.toasts {
             ui.colored_label(if *err { RED } else { GREEN }, msg.lines().next().unwrap_or(""));
         }
-        if self.hotkeys.mode == Mode::Unavailable {
+        if self.hotkeys.mode() == Mode::Unavailable {
             ui.label(RichText::new("Global hotkeys unavailable. See Settings → Hotkeys.").weak().small());
         }
     }
@@ -792,7 +817,7 @@ impl NimbleClipsApp {
         }
         *self.shared.config.lock().unwrap() = new.clone();
         self.hotkeys.update(&new.hotkeys);
-        self.shared.log(self.hotkeys.status.clone());
+        self.shared.log(self.hotkeys.status());
         if old.launch_on_startup != new.launch_on_startup
             && let Err(e) = util::set_autostart(new.launch_on_startup)
         {
@@ -981,7 +1006,7 @@ impl NimbleClipsApp {
             ui.end_row();
 
             ui.label("");
-            ui.checkbox(&mut c.nvenc_spatial_aq, "Spatial adaptive quantization (sharper detail, recommended)");
+            ui.checkbox(&mut c.nvenc_spatial_aq, "Spatial adaptive quantization (slightly sharper, about 18% larger files)");
             ui.end_row();
         });
     }
@@ -1052,25 +1077,10 @@ impl NimbleClipsApp {
 
     fn settings_hotkeys(&mut self, ui: &mut egui::Ui) {
         section(ui, "Hotkeys");
-        let color = if self.hotkeys.mode == Mode::Unavailable { Color32::YELLOW } else { Color32::GRAY };
-        ui.label(RichText::new(&self.hotkeys.status).color(color));
-        if self.hotkeys.mode != Mode::Global {
-            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "nimbleclips".into());
-            ui.collapsing("Bind keys in your desktop instead", |ui| {
-                ui.label("Any desktop or compositor shortcut can run these commands:");
-                for (cmd, what) in [
-                    ("save", "save a clip (default length)"),
-                    ("save 300", "save the last 5 minutes"),
-                    ("screenshot", "take a screenshot"),
-                    ("record", "start/stop recording"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.code(format!("\"{exe}\" {cmd}"));
-                        ui.label(RichText::new(what).weak());
-                    });
-                }
-            });
-        }
+        let color = if self.hotkeys.mode() == Mode::Unavailable { Color32::YELLOW } else { Color32::GRAY };
+        ui.label(RichText::new(self.hotkeys.status()).color(color));
+        #[cfg(target_os = "linux")]
+        self.hotkey_fallbacks(ui);
         ui.add_space(4.0);
         let default_secs = self.cfg.clip_seconds;
         let mut remove = None;
@@ -1135,6 +1145,57 @@ impl NimbleClipsApp {
                 .weak()
                 .small(),
         );
+    }
+
+    /// The two ways to get hotkeys when the desktop can't provide them.
+    #[cfg(target_os = "linux")]
+    fn hotkey_fallbacks(&mut self, ui: &mut egui::Ui) {
+        use crate::keybinds::{self, Desktop};
+        let wayland = util::is_wayland();
+        let needed = self.hotkeys.mode() == Mode::Unavailable;
+        egui::CollapsingHeader::new("Other ways to set up hotkeys").default_open(needed).show(ui, |ui| {
+            let desktop = Desktop::current();
+            ui.label(RichText::new(format!("Keybinds in {}", desktop.name())).strong());
+            ui.label(RichText::new(desktop.instructions()).weak());
+            if ui.button("Copy keybinds").clicked() {
+                ui.ctx().copy_text(keybinds::snippet(desktop, &self.cfg.hotkeys, &keybinds::program()));
+                self.toast("Keybinds copied to the clipboard", false);
+            }
+            if !wayland {
+                return;
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Keyboard access").strong());
+            ui.label(
+                RichText::new(
+                    "Lets NimbleClips see your hotkeys directly, on any desktop. It asks for your password once. \
+                     The catch: any program you run could then read your key presses.",
+                )
+                .weak(),
+            );
+            let busy = self.access_busy.load(Ordering::SeqCst);
+            if crate::access::is_granted_by_us() {
+                if ui.add_enabled(!busy, egui::Button::new("Remove keyboard access")).clicked() {
+                    self.change_access(false);
+                }
+            } else if ui.add_enabled(!busy && needed, egui::Button::new("Allow keyboard access…")).clicked() {
+                self.change_access(true);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn change_access(&mut self, grant: bool) {
+        self.access_busy.store(true, Ordering::SeqCst);
+        let (busy, result, ctx) = (self.access_busy.clone(), self.access_result.clone(), self.shared.ctx.get().cloned());
+        std::thread::spawn(move || {
+            let r = if grant { crate::access::grant() } else { crate::access::revoke() };
+            *result.lock().unwrap() = Some((grant, r.map_err(|e| format!("{e:#}"))));
+            busy.store(false, Ordering::SeqCst);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
     }
 
     fn capture_hotkey(&mut self, ctx: &egui::Context) {
@@ -1349,7 +1410,7 @@ impl eframe::App for NimbleClipsApp {
         }
         // Keep the recording timer and job progress moving.
         let status = self.shared.status.lock().unwrap().clone();
-        if status.recording_since.is_some() || status.starting || !self.toasts.is_empty() {
+        if self.hotkeys.mode() == Mode::Starting || status.recording_since.is_some() || status.starting || !self.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
@@ -1368,7 +1429,7 @@ impl eframe::App for NimbleClipsApp {
         }
         let has_bottom = !self.toasts.is_empty()
             || !self.shared.jobs.lock().unwrap().is_empty()
-            || self.hotkeys.mode == Mode::Unavailable;
+            || self.hotkeys.mode() == Mode::Unavailable;
         if has_bottom {
             egui::Panel::bottom("bottom").show(ui, |ui| {
                 ui.add_space(4.0);

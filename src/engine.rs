@@ -132,16 +132,27 @@ struct Engine {
     retry_at: Option<Instant>,
 }
 
+/// Identical actions closer together than this count as one press.
+const REPEAT_WINDOW: Duration = Duration::from_millis(700);
+
 pub fn spawn(shared: Arc<Shared>, rx: Receiver<Cmd>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut e = Engine { shared, rec: None, wanted: false, failures: Vec::new(), retry_at: None };
         if e.shared.config().start_buffer_on_launch {
             e.start();
         }
+        let mut last: Option<(Cmd, Instant)> = None;
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(cmd) => e.handle(cmd),
+                Ok(cmd) => {
+                    let action = matches!(cmd, Cmd::SaveClip(_) | Cmd::Screenshot | Cmd::ToggleRecording);
+                    let repeat = last.as_ref().is_some_and(|(c, t)| *c == cmd && t.elapsed() < REPEAT_WINDOW);
+                    if !(action && repeat) {
+                        last = Some((cmd.clone(), Instant::now()));
+                        e.handle(cmd);
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => e.tick(),
             }
         }

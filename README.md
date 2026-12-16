@@ -77,23 +77,23 @@ The release binary needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36
 
 ## Hotkeys on Linux Wayland
 
-Wayland doesn't let apps grab keys globally. Pick one of these:
+NimbleClips tries these in order:
 
-1. **Read input devices directly** (works with every compositor, including Mouse4/5):
-   ```sh
-   sudo usermod -aG input $USER   # then log out and back in
-   ```
-   Note: any program in the `input` group can read your keyboard.
-2. **Bind keys in your compositor** to NimbleClips's commands:
-   - niri (`~/.config/niri/config.kdl`, in `binds { }`):
-     ```kdl
-     F8 { spawn "nimbleclips" "save"; }
-     Shift+F8 { spawn "nimbleclips" "save" "300"; }
-     F10 { spawn "nimbleclips" "screenshot"; }
-     ```
-   - Hyprland: `bind = , F8, exec, nimbleclips save`
-   - Sway: `bindsym F8 exec nimbleclips save`
-   - KDE / GNOME: Settings → Keyboard → Custom Shortcuts → command `nimbleclips save`
+1. **Your desktop's shortcut portal** (KDE Plasma, GNOME 48 or later, and other desktops that
+   implement `GlobalShortcuts`). Your desktop may ask you to approve the keys. It only tells
+   NimbleClips when those shortcuts are pressed. NimbleClips adds a desktop entry for itself
+   in `~/.local/share/applications`, which the portal requires. No administrator rights needed.
+2. **Reading the keyboard directly**, if your user already has access to input devices.
+3. **Manual setup**, on desktops without a working portal (often niri, Sway, Hyprland).
+   Open Settings → Hotkeys → *Other ways to set up hotkeys*:
+   - **Copy keybinds** gives you ready-made lines for your desktop, running `nimbleclips save`
+     and friends.
+   - **Allow keyboard access** asks for your password once and adds a udev rule
+     (`/etc/udev/rules.d/70-nimbleclips-input.rules`). It works on any systemd desktop, but it
+     means any program you run could read your key presses. The same page removes it.
+
+Mouse side buttons can't be portal shortcuts, so they need option 2 or keyboard access.
+With the portal, change keys in your desktop's shortcut settings if it keeps the old ones.
 
 On X11 and Windows, hotkeys work out of the box.
 

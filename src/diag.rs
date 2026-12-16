@@ -134,8 +134,8 @@ pub fn run() -> Vec<Check> {
         check(
             "Global hotkeys",
             Level::Warn,
-            "Wayland needs one of these: keyboard access, or keys bound in your desktop to `nimbleclips save`.",
-            Some("sudo usermod -aG input $USER   (then log out and back in)".into()),
+            "Your desktop is asked for them when the app starts. If it can't, see Settings → Hotkeys.",
+            None,
         )
     });
     v

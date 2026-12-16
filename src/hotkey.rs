@@ -161,18 +161,37 @@ type Bindings = Arc<RwLock<Vec<(Hotkey, Action)>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// Waiting for the desktop (it may be showing an approval dialog).
+    Starting,
+    Portal,
     InputDevices,
     Global,
     Unavailable,
+}
+
+#[derive(Clone)]
+struct State {
+    mode: Mode,
+    status: String,
+}
+
+fn set_state(state: &Mutex<State>, mode: Mode, status: impl Into<String>) {
+    let status = status.into();
+    eprintln!("hotkeys: {status}");
+    *state.lock().unwrap() = State { mode, status: status.into() };
 }
 
 pub struct Hotkeys {
     bindings: Bindings,
     /// While true, presses are ignored (the settings page is recording a new key).
     pub suspended: Arc<AtomicBool>,
-    pub mode: Mode,
-    pub status: String,
+    state: Arc<Mutex<State>>,
     global: Option<GlobalState>,
+    /// Asks the portal thread to apply changed bindings.
+    #[cfg(target_os = "linux")]
+    rebind: Option<Sender<()>>,
+    #[cfg(target_os = "linux")]
+    tx: Sender<Cmd>,
 }
 
 struct GlobalState {
@@ -185,64 +204,139 @@ fn parse_binds(binds: &[Bind]) -> Vec<(Hotkey, Action)> {
     binds.iter().filter_map(|b| Some((Hotkey::parse(&b.hotkey)?, b.action))).collect()
 }
 
+const MANUAL: &str = "Global hotkeys aren't set up yet. Use \"Copy keybinds\" below to add them to your \
+                      desktop's settings, or allow keyboard access.";
+
+/// Wayland: ask the desktop first, then read the keyboard directly, else leave it to the user.
+#[cfg(target_os = "linux")]
+fn run_portal(
+    bindings: Bindings,
+    suspended: Arc<AtomicBool>,
+    tx: Sender<Cmd>,
+    state: Arc<Mutex<State>>,
+    changes: std::sync::mpsc::Receiver<()>,
+) {
+    use crate::portal;
+    // Mouse buttons can't be desktop shortcuts; read just those directly when we're allowed to.
+    let mouse_only = Arc::new(AtomicBool::new(true));
+    let start_input = || input_devices::start(bindings.clone(), suspended.clone(), tx.clone(), mouse_only.clone());
+
+    if let Err(e) = portal::ensure_desktop_entry() {
+        eprintln!("could not write the desktop entry: {e:#}");
+    }
+    let mut wanted = portal::wanted(&bindings.read().unwrap());
+    let result = portal::Portal::connect(tx.clone(), suspended.clone())
+        .and_then(|mut p| p.bind(&wanted).map(|keys| (p, keys)));
+    let describe = |keys: Vec<String>| format!("Global hotkeys provided by your desktop. {}", keys.join(", "));
+
+    match result {
+        Ok((mut p, keys)) => {
+            set_state(&state, Mode::Portal, describe(keys));
+            let has_mouse = bindings.read().unwrap().iter().any(|(h, _)| h.key.starts_with("Mouse"));
+            if has_mouse {
+                start_input();
+            }
+            while changes.recv().is_ok() {
+                while changes.try_recv().is_ok() {}
+                let new = portal::wanted(&bindings.read().unwrap());
+                if new == wanted {
+                    continue;
+                }
+                wanted = new;
+                match p.bind(&wanted) {
+                    Ok(keys) => set_state(&state, Mode::Portal, describe(keys)),
+                    Err(e) => set_state(&state, Mode::Unavailable, format!("{MANUAL} ({e:#})")),
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("desktop portal hotkeys unavailable: {e:#}");
+            mouse_only.store(false, Ordering::Relaxed);
+            if start_input() {
+                set_state(&state, Mode::InputDevices, "Global hotkeys active (reading the keyboard directly).");
+            } else {
+                set_state(&state, Mode::Unavailable, MANUAL);
+            }
+        }
+    }
+}
+
 impl Hotkeys {
     /// Must be called on the main thread (the OS hotkey APIs require it).
     pub fn start(tx: Sender<Cmd>, binds: &[Bind]) -> Hotkeys {
         let bindings: Bindings = Arc::new(RwLock::new(parse_binds(binds)));
         let suspended = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(State { mode: Mode::Unavailable, status: MANUAL.into() }));
         let mut hk = Hotkeys {
             bindings: bindings.clone(),
             suspended: suspended.clone(),
-            mode: Mode::Unavailable,
-            status: String::new(),
+            state: state.clone(),
             global: None,
+            #[cfg(target_os = "linux")]
+            rebind: None,
+            #[cfg(target_os = "linux")]
+            tx: tx.clone(),
         };
 
         #[cfg(target_os = "linux")]
-        if input_devices::start(bindings.clone(), suspended.clone(), tx.clone()) {
-            hk.mode = Mode::InputDevices;
-            hk.status = "Global hotkeys active (reading keyboards and mice via /dev/input).".into();
-            return hk;
-        }
-
-        let global_possible = !crate::util::is_wayland();
-        if global_possible {
-            match global_hotkey::GlobalHotKeyManager::new() {
-                Ok(manager) => {
-                    let ids = Arc::new(Mutex::new(HashMap::new()));
-                    let thread_ids = ids.clone();
-                    std::thread::spawn(move || {
-                        let rx = global_hotkey::GlobalHotKeyEvent::receiver();
-                        while let Ok(ev) = rx.recv() {
-                            if ev.state != global_hotkey::HotKeyState::Pressed || suspended.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            if let Some(a) = thread_ids.lock().unwrap().get(&ev.id).copied() {
-                                let _ = tx.send(action_cmd(a));
-                            }
-                        }
-                    });
-                    hk.global = Some(GlobalState { manager, registered: Vec::new(), ids });
-                    hk.mode = Mode::Global;
-                    hk.update(binds);
-                    return hk;
-                }
-                Err(e) => hk.status = format!("Could not register global hotkeys: {e}"),
+        {
+            if crate::util::is_wayland() {
+                let (changes_tx, changes_rx) = std::sync::mpsc::channel();
+                hk.rebind = Some(changes_tx);
+                set_state(&state, Mode::Starting, "Asking your desktop for global hotkeys…");
+                std::thread::spawn(move || run_portal(bindings, suspended, tx, state, changes_rx));
+                return hk;
+            }
+            if input_devices::start(bindings, suspended.clone(), tx.clone(), Default::default()) {
+                set_state(&state, Mode::InputDevices, "Global hotkeys active (reading the keyboard directly).");
+                return hk;
             }
         }
 
-        if hk.status.is_empty() {
-            hk.status = if cfg!(target_os = "linux") {
-                "Global hotkeys need access to input devices on Wayland. Either add yourself to the \
-                 'input' group (sudo usermod -aG input $USER, then log out and back in), or bind keys \
-                 in your desktop/compositor settings to run `nimbleclips save`, `nimbleclips screenshot` or \
-                 `nimbleclips record`."
-                    .into()
-            } else {
-                "Global hotkeys are unavailable.".into()
-            };
+        match global_hotkey::GlobalHotKeyManager::new() {
+            Ok(manager) => {
+                let ids = Arc::new(Mutex::new(HashMap::new()));
+                let thread_ids = ids.clone();
+                std::thread::spawn(move || {
+                    let rx = global_hotkey::GlobalHotKeyEvent::receiver();
+                    while let Ok(ev) = rx.recv() {
+                        if ev.state != global_hotkey::HotKeyState::Pressed || suspended.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Some(a) = thread_ids.lock().unwrap().get(&ev.id).copied() {
+                            let _ = tx.send(action_cmd(a));
+                        }
+                    }
+                });
+                hk.global = Some(GlobalState { manager, registered: Vec::new(), ids });
+                set_state(&hk.state, Mode::Global, "Global hotkeys active.");
+                hk.update(binds);
+            }
+            Err(e) => set_state(&hk.state, Mode::Unavailable, format!("Could not register global hotkeys: {e}")),
         }
         hk
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.state.lock().unwrap().mode
+    }
+
+    pub fn status(&self) -> String {
+        self.state.lock().unwrap().status.clone()
+    }
+
+    /// Try again after keyboard access was granted.
+    #[cfg(target_os = "linux")]
+    pub fn retry_input(&mut self) -> bool {
+        if self.mode() != Mode::Unavailable {
+            return false;
+        }
+        let started =
+            input_devices::start(self.bindings.clone(), self.suspended.clone(), self.tx.clone(), Default::default());
+        if started {
+            set_state(&self.state, Mode::InputDevices, "Global hotkeys active (reading the keyboard directly).");
+        }
+        started
     }
 
     pub fn update(&mut self, binds: &[Bind]) {
@@ -254,6 +348,10 @@ impl Hotkeys {
             }
         }
         *self.bindings.write().unwrap() = parsed.clone();
+        #[cfg(target_os = "linux")]
+        if let Some(rebind) = &self.rebind {
+            let _ = rebind.send(());
+        }
 
         if let Some(g) = &mut self.global {
             let _ = g.manager.unregister_all(&g.registered);
@@ -272,13 +370,14 @@ impl Hotkeys {
                     None => problems.push(format!("{hk} can't be used as a global hotkey here")),
                 }
             }
-            self.status = if problems.is_empty() {
-                "Global hotkeys active.".into()
+            let status = if problems.is_empty() {
+                "Global hotkeys active.".to_string()
             } else {
                 format!("Some hotkeys could not be registered: {}", problems.join("; "))
             };
-        } else if self.mode == Mode::InputDevices && !problems.is_empty() {
-            self.status = problems.join("; ");
+            set_state(&self.state, Mode::Global, status);
+        } else if !problems.is_empty() {
+            self.state.lock().unwrap().status = problems.join("; ");
         }
     }
 
@@ -418,11 +517,17 @@ mod input_devices {
         bindings: Bindings,
         suspended: Arc<AtomicBool>,
         tx: Sender<Cmd>,
+        mouse_only: Arc<AtomicBool>,
         pressed: Mutex<HashSet<u16>>,
         open: Mutex<HashSet<PathBuf>>,
     }
 
-    pub fn start(bindings: Bindings, suspended: Arc<AtomicBool>, tx: Sender<Cmd>) -> bool {
+    pub fn start(
+        bindings: Bindings,
+        suspended: Arc<AtomicBool>,
+        tx: Sender<Cmd>,
+        mouse_only: Arc<AtomicBool>,
+    ) -> bool {
         let devices: Vec<(PathBuf, Device)> = evdev::enumerate().filter(|(_, d)| relevant(d)).collect();
         if devices.is_empty() {
             return false;
@@ -431,6 +536,7 @@ mod input_devices {
             bindings,
             suspended,
             tx,
+            mouse_only,
             pressed: Mutex::new(HashSet::new()),
             open: Mutex::new(HashSet::new()),
         });
@@ -489,6 +595,7 @@ mod input_devices {
                 let (ctrl, shift, alt, meta) = (down(CTRL), down(SHIFT), down(ALT), down(META));
                 for (hk, action) in s.bindings.read().unwrap().iter() {
                     if code(&hk.key) == Some(ev_code)
+                        && (!s.mouse_only.load(Ordering::Relaxed) || hk.key.starts_with("Mouse"))
                         && hk.ctrl == ctrl
                         && hk.shift == shift
                         && hk.alt == alt

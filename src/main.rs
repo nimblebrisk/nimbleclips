@@ -1,6 +1,8 @@
 // No console window for the GUI on Windows (release builds).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod access;
 mod app;
 mod appinfo;
 mod config;
@@ -8,7 +10,11 @@ mod diag;
 mod engine;
 mod hotkey;
 mod ipc;
+#[cfg(target_os = "linux")]
+mod keybinds;
 mod library;
+#[cfg(target_os = "linux")]
+mod portal;
 mod recorder;
 mod util;
 

@@ -1,6 +1,5 @@
 #!/bin/sh
-# Install NimbleClips system-wide. The desktop entry is what lets the desktop portal
-# give NimbleClips global hotkeys on Wayland.
+# Install NimbleClips system-wide, so it is on your PATH and in your app menu.
 #   sudo sh install.sh              install
 #   sudo sh install.sh --uninstall  remove
 set -eu
