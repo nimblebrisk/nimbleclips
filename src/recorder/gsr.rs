@@ -16,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 const BIN: &str = "gpu-screen-recorder";
 
+/// Keyframe interval passed to gpu-screen-recorder (`-keyint`), in seconds.
+const GSR_KEYINT_SECS: u32 = 2;
+
 pub struct Gsr {
     child: Child,
     tail: Tail,
@@ -153,6 +156,7 @@ impl Gsr {
         if is_nvidia() && !codec.ends_with("_software") {
             arg("-tune", cfg.nvenc_preset.gsr_tune().into());
         }
+        arg("-keyint", GSR_KEYINT_SECS.to_string());
         arg("-fm", if cfg.constant_framerate { "cfr" } else { "vfr" }.into());
         arg("-cursor", if cfg.record_cursor { "yes" } else { "no" }.into());
         if let Some((w, h)) = cfg.resolution.limit() {
@@ -295,6 +299,9 @@ impl Recorder for Gsr {
     }
 
     fn save_clip(&mut self, seconds: u32, staging: &Path) -> Result<PathBuf> {
+        // Clips can only start on a keyframe, so the start is rounded back by up to one
+        // keyframe interval. Ask for that much extra so the clip is never shorter than requested.
+        let seconds = seconds + GSR_KEYINT_SECS;
         if self.ipc.is_some() {
             let data = self.request("save-replay", serde_json::json!({ "seconds": seconds }))?;
             return Ok(PathBuf::from(data.as_str().context("no file path in reply")?));

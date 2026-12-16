@@ -351,6 +351,7 @@ impl Config {
             })
             .max()
             .unwrap_or(0);
-        longest.max(self.clip_seconds).clamp(5, 3600)
+        // +2 s: a clip can start up to one keyframe interval before the requested length.
+        longest.max(self.clip_seconds).clamp(5, 3600) + 2
     }
 }
