@@ -96,7 +96,7 @@ pub fn codecs() -> Vec<Choice> {
     v
 }
 
-fn is_nvidia() -> bool {
+pub fn is_nvidia() -> bool {
     output(&["--info"]).lines().any(|l| l == "vendor|nvidia")
 }
 

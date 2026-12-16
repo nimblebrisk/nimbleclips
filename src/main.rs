@@ -18,6 +18,7 @@ mod library;
 #[cfg(target_os = "linux")]
 mod portal;
 mod recorder;
+mod theme;
 mod util;
 
 use std::sync::Arc;

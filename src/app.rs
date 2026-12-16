@@ -6,10 +6,11 @@ use crate::config::{
     Resolution, WindowsCapture, fmt_secs,
 };
 use crate::diag::Level;
-use crate::engine::{Cmd, Event, Shared};
+use crate::engine::{Cmd, Event, Shared, Status};
 use crate::hotkey::{Hotkey, Hotkeys, Mode};
 use crate::library::{self, Entry, MediaKind};
 use crate::recorder::{self, Choice, SysInfo};
+use crate::theme::{self, ACCENT, GREEN, MUTED, RED, STRONG, YELLOW};
 use crate::util::{self, MediaInfo};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -21,18 +22,41 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CARD_W: f32 = 232.0;
+const CARD_W: f32 = 240.0;
 const THUMB_H: f32 = CARD_W * 9.0 / 16.0;
-const CARD_H: f32 = THUMB_H + 46.0;
-const ACCENT: Color32 = Color32::from_rgb(0x5b, 0x8d, 0xef);
-const RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
-const GREEN: Color32 = Color32::from_rgb(0x46, 0xa7, 0x58);
+const CARD_H: f32 = THUMB_H + 54.0;
+/// The narrowest the clip editor gets.
+const EDITOR_MIN: f32 = 300.0;
+/// Limits of the interface size setting.
+const UI_SCALE_MIN: f32 = 0.75;
+const UI_SCALE_MAX: f32 = 2.5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
     Settings,
     Log,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    General,
+    Recording,
+    Audio,
+    Hotkeys,
+    Storage,
+    Check,
+}
+
+impl Page {
+    const ALL: [(Page, &str, &str); 6] = [
+        (Page::General, "General", "How NimbleClips looks and behaves"),
+        (Page::Recording, "Recording", "Clip length, picture quality and what gets captured"),
+        (Page::Audio, "Audio", "What you hear in your clips"),
+        (Page::Hotkeys, "Hotkeys", "Keys that work while you play"),
+        (Page::Storage, "Storage", "Where clips go and how much room they may use"),
+        (Page::Check, "System check", "Whether everything needed for recording is installed"),
+    ];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +101,7 @@ pub struct NimbleClipsApp {
     hotkeys: Hotkeys,
 
     tab: Tab,
+    page: Page,
     filter: Filter,
     game: Option<String>,
     search: String,
@@ -113,8 +138,9 @@ impl NimbleClipsApp {
         minimized: bool,
     ) -> Self {
         let _ = shared.ctx.set(cc.egui_ctx.clone());
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::apply(&cc.egui_ctx);
         let cfg = shared.config();
+        cc.egui_ctx.set_zoom_factor(cfg.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX));
         let hotkeys = Hotkeys::start(tx.clone(), &cfg.hotkeys);
         shared.log(hotkeys.status());
 
@@ -136,6 +162,7 @@ impl NimbleClipsApp {
             engine: Some(engine),
             hotkeys,
             tab: Tab::Library,
+            page: Page::General,
             filter: Filter::All,
             game: None,
             search: String::new(),
@@ -303,90 +330,112 @@ impl NimbleClipsApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let status = self.shared.status.lock().unwrap().clone();
         let cfg = self.shared.config();
-        ui.add_space(6.0);
+        // Narrow windows (or large interface sizes) give the buttons a line of their own.
+        let wide = ui.available_width() >= 760.0;
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("NimbleClips").strong());
-            ui.add_space(12.0);
+            // As tall as the tabs, so the name is centred beside them.
+            ui.set_min_height(34.0);
+            ui.label(RichText::new("NimbleClips").size(19.0).strong().color(STRONG));
+            ui.add_space(10.0);
+            theme::segmented(
+                ui,
+                &mut self.tab,
+                &[(Tab::Library, "Library"), (Tab::Settings, "Settings"), (Tab::Log, "Log")],
+            );
+            if wide {
+                self.actions(ui, &status, &cfg);
+            }
+        });
+        ui.add_space(2.0);
+        // Second line: whether the buffer is running, and the switch for it.
+        ui.horizontal(|ui| {
             let (color, text) = if let Some(since) = status.recording_since {
                 (RED, format!("Recording {}", util::fmt_duration(since.elapsed().as_secs_f64())))
             } else if status.running {
                 (GREEN, "Replay buffer on".to_string())
             } else if status.starting {
-                (Color32::YELLOW, "Starting…".to_string())
+                (YELLOW, "Starting…".to_string())
             } else {
-                (Color32::GRAY, "Replay buffer off".to_string())
+                (MUTED, "Replay buffer off".to_string())
             };
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 5.5, color);
-            ui.label(RichText::new(text).strong());
-            if !status.description.is_empty() && status.running {
-                ui.label(RichText::new(&status.description).weak().small());
+            let mut on = status.running || status.starting;
+            if theme::switch(ui, &mut on).on_hover_text("Turn the replay buffer on or off").changed() {
+                self.send(if on { Cmd::StartBuffer } else { Cmd::StopBuffer });
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if status.running || status.starting {
-                    if ui.button("Stop buffer").clicked() {
-                        self.send(Cmd::StopBuffer);
-                    }
-                } else if ui.button("Start buffer").clicked() {
-                    self.send(Cmd::StartBuffer);
-                }
-                let rec_label = if status.recording_since.is_some() { "Stop recording" } else { "Record" };
-                let rec_btn = egui::Button::new(RichText::new(rec_label).color(if status.recording_since.is_some() {
-                    RED
-                } else {
-                    Color32::LIGHT_GRAY
-                }));
-                if ui.add_enabled(status.running, rec_btn).clicked() {
-                    self.send(Cmd::ToggleRecording);
-                }
-                if ui.add_enabled(status.running, egui::Button::new("Screenshot")).clicked() {
-                    self.send(Cmd::Screenshot);
-                }
-                let clip_btn = egui::Button::new(
-                    RichText::new(format!("Save clip ({})", fmt_secs(cfg.clip_seconds))).strong().color(Color32::WHITE),
-                )
-                .fill(ACCENT);
-                if ui.add_enabled(status.running, clip_btn).clicked() {
-                    self.send(Cmd::SaveClip(0));
-                }
-            });
+            theme::pill(ui, &text, color);
+            if status.running {
+                ui.add(egui::Label::new(RichText::new(&status.description).small().color(MUTED)).truncate());
+            } else if let Some(err) = &status.error {
+                let first = err.lines().next().unwrap_or("").to_string();
+                ui.add(egui::Label::new(RichText::new(first).color(RED)).truncate()).on_hover_text(err);
+            }
         });
-        if let Some(err) = &status.error
-            && !status.running
-        {
-            ui.colored_label(RED, err.lines().next().unwrap_or(""));
+        if !wide {
+            ui.horizontal(|ui| self.actions(ui, &status, &cfg));
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Library, "Library");
-            ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
-            ui.selectable_value(&mut self.tab, Tab::Log, "Log");
-        });
-        ui.add_space(2.0);
     }
 
-    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+    /// Save, record and screenshot, laid out from the right.
+    fn actions(&self, ui: &mut egui::Ui, status: &Status, cfg: &Config) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let clip = theme::primary(format!("Save last {}", fmt_secs(cfg.clip_seconds)));
+            if ui.add_enabled(status.running, clip).clicked() {
+                self.send(Cmd::SaveClip(0));
+            }
+            let recording = status.recording_since.is_some();
+            let label = if recording { "Stop recording" } else { "Record" };
+            let color = if recording { RED } else { theme::TEXT };
+            if ui.add_enabled(status.running, egui::Button::new(RichText::new(label).color(color))).clicked() {
+                self.send(Cmd::ToggleRecording);
+            }
+            if ui.add_enabled(status.running, egui::Button::new("Screenshot")).clicked() {
+                self.send(Cmd::Screenshot);
+            }
+        });
+    }
+
+    /// Progress and messages, floating in the corner.
+    fn notices(&mut self, ctx: &egui::Context) {
         let mut jobs = self.shared.jobs.lock().unwrap();
         jobs.retain(|j| !j.done || j.result.as_ref().is_some_and(|r| r.is_err()));
-        for j in jobs.iter() {
-            ui.horizontal(|ui| {
-                ui.label(&j.label);
-                match &j.result {
-                    Some(Err(e)) => {
-                        ui.colored_label(RED, e.lines().next().unwrap_or(""));
-                    }
-                    _ => {
-                        ui.add(egui::ProgressBar::new(j.progress).desired_width(220.0).show_percentage());
-                    }
+        let jobs_now = jobs.clone();
+        drop(jobs);
+        if jobs_now.is_empty() && self.toasts.is_empty() {
+            return;
+        }
+        let mut dismiss = None;
+        egui::Area::new(egui::Id::unique("notices"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                const WIDTH: f32 = 320.0;
+                for j in &jobs_now {
+                    theme::card().show(ui, |ui| {
+                        ui.set_width(WIDTH);
+                        ui.label(&j.label);
+                        match &j.result {
+                            Some(Err(e)) => {
+                                ui.colored_label(RED, e.lines().next().unwrap_or(""));
+                                if ui.button("Dismiss").clicked() {
+                                    dismiss = Some(j.id);
+                                }
+                            }
+                            _ => {
+                                ui.add(egui::ProgressBar::new(j.progress).show_percentage().fill(ACCENT));
+                            }
+                        }
+                    });
+                }
+                for (msg, err, _) in &self.toasts {
+                    let color = if *err { RED } else { GREEN };
+                    theme::card().stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.7))).show(ui, |ui| {
+                        ui.set_width(WIDTH);
+                        ui.label(RichText::new(msg.lines().next().unwrap_or("")).color(STRONG));
+                    });
                 }
             });
-        }
-        drop(jobs);
-        for (msg, err, _) in &self.toasts {
-            ui.colored_label(if *err { RED } else { GREEN }, msg.lines().next().unwrap_or(""));
-        }
-        if self.hotkeys.mode() == Mode::Unavailable {
-            ui.label(RichText::new("Global hotkeys unavailable. See Settings > Hotkeys.").weak().small());
+        if let Some(id) = dismiss {
+            self.shared.jobs.lock().unwrap().retain(|j| j.id != id);
         }
     }
 
@@ -410,22 +459,27 @@ impl NimbleClipsApp {
     }
 
     fn library_sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search…").desired_width(f32::INFINITY));
-        ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Search clips…")
+                .margin(egui::Margin::symmetric(10, 7))
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
         let count = |k: Option<MediaKind>| self.entries.iter().filter(|e| k.is_none_or(|k| e.kind == k)).count();
         let favs = self.entries.iter().filter(|e| e.favorite).count();
-        for (f, label) in [
-            (Filter::All, format!("All ({})", count(None))),
-            (Filter::Clips, format!("Clips ({})", count(Some(MediaKind::Clip)))),
-            (Filter::Recordings, format!("Recordings ({})", count(Some(MediaKind::Recording)))),
-            (Filter::Screenshots, format!("Screenshots ({})", count(Some(MediaKind::Screenshot)))),
-            (Filter::Favorites, format!("Favorites ({favs})")),
+        for (f, label, n) in [
+            (Filter::All, "Everything", count(None)),
+            (Filter::Clips, "Clips", count(Some(MediaKind::Clip))),
+            (Filter::Recordings, "Recordings", count(Some(MediaKind::Recording))),
+            (Filter::Screenshots, "Screenshots", count(Some(MediaKind::Screenshot))),
+            (Filter::Favorites, "Favorites", favs),
         ] {
-            ui.selectable_value(&mut self.filter, f, label);
+            if theme::nav_item(ui, self.filter == f, label, Some(n)).clicked() {
+                self.filter = f;
+            }
         }
-        ui.separator();
-        ui.label(RichText::new("Games & apps").weak());
         let mut games: Vec<(String, usize)> = Vec::new();
         for e in &self.entries {
             if e.game.is_empty() {
@@ -437,37 +491,51 @@ impl NimbleClipsApp {
             }
         }
         games.sort_by_key(|a| a.0.to_lowercase());
-        egui::ScrollArea::vertical().id_salt("games").show(ui, |ui| {
-            if ui.selectable_label(self.game.is_none(), "Everything").clicked() {
-                self.game = None;
-            }
-            for (g, n) in games {
-                let sel = self.game.as_ref() == Some(&g);
-                if ui.selectable_label(sel, format!("{g} ({n})")).clicked() {
-                    self.game = if sel { None } else { Some(g) };
-                }
-            }
-        });
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(6.0);
-            if ui.button("Open clips folder").clicked() {
+            if ui.add(egui::Button::new("Open clips folder").min_size(Vec2::new(ui.available_width(), 0.0))).clicked() {
                 let dir = self.shared.config().output_dir;
                 let _ = std::fs::create_dir_all(&dir);
                 util::open_path(&dir);
             }
             let total: u64 = self.entries.iter().map(|e| e.size).sum();
             ui.label(
-                RichText::new(format!("{} files · {}", self.entries.len(), util::human_size(total))).weak().small(),
+                RichText::new(format!("{} files · {}", self.entries.len(), util::human_size(total)))
+                    .small()
+                    .color(MUTED),
             );
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                if games.is_empty() {
+                    return;
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("GAMES & APPS").small().strong().color(MUTED));
+                egui::ScrollArea::vertical().id_salt("games").show(ui, |ui| {
+                    if theme::nav_item(ui, self.game.is_none(), "All", None).clicked() {
+                        self.game = None;
+                    }
+                    for (g, n) in games {
+                        let sel = self.game.as_ref() == Some(&g);
+                        if theme::nav_item(ui, sel, &g, Some(n)).clicked() {
+                            self.game = if sel { None } else { Some(g) };
+                        }
+                    }
+                });
+            });
         });
     }
 
     fn library_grid(&mut self, ui: &mut egui::Ui) {
         let items = self.visible_entries();
         if items.is_empty() {
-            ui.add_space(40.0);
+            ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Nothing here yet").size(18.0));
+                let filtered = !self.entries.is_empty();
+                let title = if filtered { "Nothing matches" } else { "No clips yet" };
+                ui.label(RichText::new(title).heading().color(STRONG));
+                if filtered {
+                    ui.label(RichText::new("Try another filter or search.").color(MUTED));
+                    return;
+                }
                 let hk = self
                     .shared
                     .config()
@@ -475,14 +543,15 @@ impl NimbleClipsApp {
                     .iter()
                     .find(|b| matches!(b.action, Action::SaveClip { .. }))
                     .map(|b| b.hotkey.clone());
-                ui.label(match hk {
-                    Some(h) => format!("Press {h} (or the Save clip button) to save the last moments of gameplay."),
-                    None => "Use the Save clip button to save the last moments of gameplay.".into(),
-                });
+                let text = match hk {
+                    Some(h) => format!("Press {h} while you play to save the last moments."),
+                    None => "Use the Save button above to save the last moments.".into(),
+                };
+                ui.label(RichText::new(text).color(MUTED));
             });
             return;
         }
-        let spacing = 10.0;
+        let spacing = 14.0;
         let cols = (((ui.available_width() + spacing) / (CARD_W + spacing)).floor() as usize).max(1);
         let rows = items.len().div_ceil(cols);
         let selected = self.editor.as_ref().map(|e| e.path.clone());
@@ -521,7 +590,8 @@ impl NimbleClipsApp {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), egui::Sense::click());
         let painter = ui.painter_at(rect);
         let hovered = resp.hovered();
-        painter.rect_filled(rect, 8.0, if hovered { Color32::from_gray(48) } else { Color32::from_gray(36) });
+        let fill = if hovered { theme::CARD_HOVER } else { theme::CARD };
+        painter.rect_filled(rect, theme::RADIUS, fill);
         let thumb_rect = egui::Rect::from_min_size(rect.min, Vec2::new(CARD_W, THUMB_H));
         match self.thumbs.get(&e.path) {
             Some(Thumb::Ready(tex)) => {
@@ -529,7 +599,7 @@ impl NimbleClipsApp {
                 let size = tex.resolution_vec2();
                 let scale = (CARD_W / size.x).min(THUMB_H / size.y);
                 let r = egui::Rect::from_center_size(thumb_rect.center(), size * scale);
-                painter.rect_filled(thumb_rect, 8.0, Color32::BLACK);
+                painter.rect_filled(thumb_rect, theme::RADIUS, Color32::BLACK);
                 painter.image(
                     tex.id(),
                     r,
@@ -552,56 +622,52 @@ impl NimbleClipsApp {
             }
         }
         // Badges.
+        let badge = |pos: egui::Pos2, anchor: egui::Align2, text: String, color: Color32| {
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), color);
+            let area = anchor.anchor_size(pos, galley.size() + Vec2::new(12.0, 5.0));
+            painter.rect_filled(area, 6.0, Color32::from_black_alpha(190));
+            painter.galley(area.min + Vec2::new(6.0, 2.5), galley, color);
+        };
         if let Some(d) = e.duration {
-            let txt = util::fmt_duration(d);
-            let pos = thumb_rect.right_bottom() - Vec2::new(6.0, 6.0);
-            let galley = painter.layout_no_wrap(txt, egui::FontId::proportional(11.0), Color32::WHITE);
-            let bg = egui::Rect::from_min_max(pos - galley.size() - Vec2::new(6.0, 2.0), pos + Vec2::new(0.0, 2.0));
-            painter.rect_filled(bg, 4.0, Color32::from_black_alpha(180));
-            painter.galley(bg.min + Vec2::new(3.0, 2.0), galley, Color32::WHITE);
+            let pos = thumb_rect.right_bottom() - Vec2::splat(8.0);
+            badge(pos, egui::Align2::RIGHT_BOTTOM, util::fmt_duration(d), Color32::WHITE);
         }
-        let badge = match e.kind {
-            MediaKind::Recording => Some("REC"),
-            MediaKind::Screenshot => Some("IMG"),
+        let kind = match e.kind {
+            MediaKind::Recording => Some("Recording"),
+            MediaKind::Screenshot => Some("Screenshot"),
             MediaKind::Clip => None,
         };
-        if let Some(b) = badge {
-            painter.text(
-                thumb_rect.left_top() + Vec2::new(8.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                b,
-                egui::FontId::proportional(11.0),
-                Color32::WHITE,
-            );
+        if let Some(k) = kind {
+            badge(thumb_rect.left_top() + Vec2::splat(8.0), egui::Align2::LEFT_TOP, k.into(), Color32::WHITE);
         }
         if e.favorite {
-            painter.text(
-                thumb_rect.right_top() + Vec2::new(-8.0, 4.0),
-                egui::Align2::RIGHT_TOP,
-                "FAV",
-                egui::FontId::proportional(11.0),
-                Color32::GOLD,
-            );
+            let pos = thumb_rect.right_top() + Vec2::new(-8.0, 8.0);
+            badge(pos, egui::Align2::RIGHT_TOP, "Favorite".into(), YELLOW);
         }
         let title = if e.game.is_empty() { e.name() } else { e.game.clone() };
         painter.text(
-            egui::pos2(rect.left() + 8.0, thumb_rect.bottom() + 7.0),
+            egui::pos2(rect.left() + 12.0, thumb_rect.bottom() + 10.0),
             egui::Align2::LEFT_TOP,
             truncate(&title, 30),
-            egui::FontId::proportional(13.5),
-            Color32::from_gray(230),
+            egui::FontId::proportional(14.0),
+            STRONG,
         );
         let when: chrono::DateTime<chrono::Local> = e.modified.into();
         painter.text(
-            egui::pos2(rect.left() + 8.0, thumb_rect.bottom() + 26.0),
+            egui::pos2(rect.left() + 12.0, thumb_rect.bottom() + 31.0),
             egui::Align2::LEFT_TOP,
             format!("{} · {}", when.format("%b %d, %H:%M"), util::human_size(e.size)),
-            egui::FontId::proportional(11.5),
-            Color32::from_gray(150),
+            egui::FontId::proportional(12.0),
+            MUTED,
         );
-        if selected {
-            painter.rect_stroke(rect.shrink(1.0), 8.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
-        }
+        let edge = if selected {
+            egui::Stroke::new(2.0, ACCENT)
+        } else if hovered {
+            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6))
+        } else {
+            egui::Stroke::new(1.0, theme::LINE)
+        };
+        painter.rect_stroke(rect, theme::RADIUS, edge, egui::StrokeKind::Inside);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -652,7 +718,7 @@ impl NimbleClipsApp {
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Play").clicked() {
+                if ui.add(theme::primary("Play")).clicked() {
                     util::open_path(&ed.path);
                 }
                 if ui.button("Show in folder").clicked() {
@@ -794,33 +860,47 @@ impl NimbleClipsApp {
     fn settings(&mut self, ui: &mut egui::Ui) {
         let live = self.shared.config();
         let dirty = live != self.cfg;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(dirty, egui::Button::new(RichText::new("Apply").strong())).clicked() {
-                self.apply(&live);
-            }
-            if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
-                self.cfg = live.clone();
-            }
-            if ui.button("Reset to defaults").clicked() {
-                self.cfg = Config::default();
-            }
-            if dirty {
-                ui.label(RichText::new("Unsaved changes").color(Color32::YELLOW));
-            }
-        });
-        ui.separator();
+        if dirty {
+            let frame = theme::bar().fill(theme::CARD);
+            egui::Panel::bottom("unsaved").frame(frame).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(YELLOW, "You have unsaved changes");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(theme::primary("Apply changes")).clicked() {
+                            self.apply(&live);
+                        }
+                        if ui.button("Discard").clicked() {
+                            self.cfg = live.clone();
+                        }
+                    });
+                });
+            });
+        }
         let sys = self.sysinfo.lock().unwrap().clone();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            self.settings_setup(ui, sys.as_ref());
-            self.settings_capture(ui, sys.as_ref());
-            self.settings_nvenc(ui);
-            self.settings_replay(ui);
-            self.settings_audio(ui, sys.as_ref());
-            self.settings_hotkeys(ui);
-            self.settings_storage(ui);
-            self.settings_general(ui);
-            ui.add_space(30.0);
+        let center = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(24, 16));
+        egui::CentralPanel::default().frame(center).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink([false, false]).show(ui, |ui| {
+                // Very wide lines are hard to follow, so keep a readable column.
+                ui.set_max_width(ui.available_width().min(780.0));
+                if let Some((_, name, about)) = Page::ALL.iter().find(|p| p.0 == self.page) {
+                    ui.label(RichText::new(*name).size(24.0).strong().color(STRONG));
+                    ui.label(RichText::new(*about).color(MUTED));
+                }
+                ui.add_space(6.0);
+                match self.page {
+                    Page::General => self.settings_general(ui),
+                    Page::Recording => {
+                        self.settings_replay(ui);
+                        self.settings_capture(ui, sys.as_ref());
+                        self.settings_nvenc(ui, sys.as_ref());
+                    }
+                    Page::Audio => self.settings_audio(ui, sys.as_ref()),
+                    Page::Hotkeys => self.settings_hotkeys(ui),
+                    Page::Storage => self.settings_storage(ui),
+                    Page::Check => self.settings_setup(ui, sys.as_ref()),
+                }
+                ui.add_space(30.0);
+            });
         });
     }
 
@@ -849,215 +929,89 @@ impl NimbleClipsApp {
         self.toast("Settings saved", false);
     }
 
-    fn settings_capture(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
-        section(ui, "Video");
-        let c = &mut self.cfg;
-        egui::Grid::new("video").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Capture backend");
-            egui::ComboBox::from_id_salt("backend")
-                .selected_text(match c.backend {
-                    Backend::Auto => "Automatic",
-                    Backend::Gsr => "gpu-screen-recorder",
-                    Backend::Ffmpeg => "ffmpeg",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut c.backend, Backend::Auto, "Automatic");
-                    if cfg!(target_os = "linux") {
-                        ui.selectable_value(&mut c.backend, Backend::Gsr, "gpu-screen-recorder (X11 + Wayland)");
-                    }
-                    ui.selectable_value(&mut c.backend, Backend::Ffmpeg, "ffmpeg");
-                });
-            ui.end_row();
-            if let Some(err) = sys.and_then(|s| s.backend_error.as_ref()) {
-                ui.label("");
-                ui.colored_label(RED, err);
-                ui.end_row();
-            }
+    /// The interface size takes effect at once and is saved on its own, so it can be
+    /// tried out without pressing Apply.
+    fn set_ui_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        self.cfg.ui_scale = scale;
+        let saved = {
+            let mut live = self.shared.config.lock().unwrap();
+            live.ui_scale = scale;
+            live.clone()
+        };
+        if let Err(e) = saved.save() {
+            self.toast(format!("Could not save settings: {e:#}"), true);
+        }
+    }
 
-            ui.label("Capture");
-            choice_combo(ui, "capture", &mut c.capture_source, sys.map(|s| s.captures.as_slice()));
-            ui.end_row();
+    /// Remember a size chosen with Ctrl and +, - or 0.
+    fn sync_zoom(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        if (zoom - self.cfg.ui_scale).abs() > 0.005 {
+            self.set_ui_scale(zoom);
+            ctx.set_zoom_factor(self.cfg.ui_scale);
+        }
+    }
 
-            if cfg!(windows) {
-                ui.label("Capture method");
-                egui::ComboBox::from_id_salt("wincap")
-                    .selected_text(match c.windows_capture {
-                        WindowsCapture::Ddagrab => "Desktop Duplication (fast)",
-                        WindowsCapture::Gdigrab => "GDI (compatible)",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut c.windows_capture,
-                            WindowsCapture::Ddagrab,
-                            "Desktop Duplication (fast)",
-                        );
-                        ui.selectable_value(&mut c.windows_capture, WindowsCapture::Gdigrab, "GDI (compatible)");
-                    });
-                ui.end_row();
-            }
-
-            ui.label("Codec");
-            choice_combo(ui, "codec", &mut c.codec, sys.map(|s| s.codecs.as_slice()));
-            ui.end_row();
-
-            ui.label("Frame rate");
-            ui.horizontal(|ui| {
-                for f in [30, 60, 120, 144] {
-                    ui.selectable_value(&mut c.fps, f, format!("{f}"));
-                }
-                ui.add(egui::DragValue::new(&mut c.fps).range(10..=240).suffix(" fps"));
-            });
-            ui.end_row();
-
-            ui.label("Resolution");
-            egui::ComboBox::from_id_salt("res").selected_text(c.resolution.label()).show_ui(ui, |ui| {
-                for r in Resolution::ALL {
-                    ui.selectable_value(&mut c.resolution, r, r.label());
-                }
-            });
-            ui.end_row();
-
-            ui.label("Rate control");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut c.rate_control, RateControl::Quality, "Constant quality");
-                ui.selectable_value(&mut c.rate_control, RateControl::Bitrate, "Constant bitrate");
-            });
-            ui.end_row();
-
-            match c.rate_control {
-                RateControl::Quality => {
-                    ui.label("Quality");
-                    ui.horizontal(|ui| {
-                        for q in QualityPreset::ALL {
-                            ui.selectable_value(&mut c.quality, q, q.label());
+    fn settings_general(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Appearance", |ui| {
+            theme::row(
+                ui,
+                "Interface size",
+                "Make everything bigger on high-resolution screens. Ctrl +/− works too.",
+                |ui| {
+                    let current = (self.cfg.ui_scale * 100.0).round() as u32;
+                    let mut chosen = current;
+                    egui::ComboBox::from_id_salt("scale").selected_text(format!("{current}%")).show_ui(ui, |ui| {
+                        for percent in [80, 90, 100, 110, 125, 150, 175, 200, 250] {
+                            ui.selectable_value(&mut chosen, percent, format!("{percent}%"));
                         }
                     });
-                }
-                RateControl::Bitrate => {
-                    ui.label("Bitrate");
-                    ui.add(egui::DragValue::new(&mut c.bitrate_kbps).range(1000..=150_000).speed(100).suffix(" kbps"));
-                }
-            }
-            ui.end_row();
-
-            ui.label("Container");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut c.container, Container::Mp4, "MP4 (plays everywhere)");
-                ui.selectable_value(&mut c.container, Container::Mkv, "MKV (crash-safe)");
-            });
-            ui.end_row();
-
-            ui.label("");
-            ui.vertical(|ui| {
-                ui.checkbox(&mut c.record_cursor, "Record mouse cursor");
-                ui.checkbox(&mut c.constant_framerate, "Constant frame rate (for video editors)");
-            });
-            ui.end_row();
-        });
-    }
-
-    fn settings_setup(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
-        section(ui, "Setup check");
-        let Some(sys) = sys else {
-            ui.add(egui::Spinner::new());
-            return;
-        };
-        for c in &sys.checks {
-            let (mark, color) = match c.level {
-                Level::Ok => ("OK", GREEN),
-                Level::Warn => ("Warning", Color32::YELLOW),
-                Level::Missing => ("Missing", RED),
-            };
-            let (mut mark, mut color, mut detail) = (mark, color, c.detail.clone());
-            // Only the running app knows whether its hotkeys actually got set up.
-            if c.name == "Global hotkeys" {
-                (mark, color, detail) = match self.hotkeys.mode() {
-                    Mode::Portal => ("OK", GREEN, "provided by your desktop".into()),
-                    Mode::InputDevices => ("OK", GREEN, "reading keyboards directly".into()),
-                    Mode::Global => ("OK", GREEN, "registered with the system".into()),
-                    Mode::Starting => ("Waiting", Color32::YELLOW, "waiting for your desktop".into()),
-                    Mode::Unavailable => ("Warning", Color32::YELLOW, "not set up; see Hotkeys below".into()),
-                };
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(color, mark);
-                ui.label(RichText::new(c.name).strong());
-                ui.label(detail);
-            });
-            if let Some(fix) = &c.fix {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(16.0);
-                    ui.add(egui::Label::new(RichText::new(fix).monospace()).selectable(true));
-                });
-            }
-        }
-        if ui.button("Check again").clicked() {
-            self.refresh_sysinfo();
-        }
-    }
-
-    fn settings_nvenc(&mut self, ui: &mut egui::Ui) {
-        section(ui, "NVIDIA encoder (NVENC)");
-        ui.label(
-            RichText::new(
-                "Used when the encoder is NVENC (automatic on NVIDIA GPUs). Other encoders ignore these settings.",
-            )
-            .weak()
-            .small(),
-        );
-        ui.add_space(4.0);
-        let c = &mut self.cfg;
-        egui::Grid::new("nvenc").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Speed / quality");
-            egui::ComboBox::from_id_salt("nvenc_preset").selected_text(c.nvenc_preset.label()).width(320.0).show_ui(
-                ui,
-                |ui| {
-                    for p in NvencPreset::ALL {
-                        ui.selectable_value(&mut c.nvenc_preset, p, p.label());
+                    if chosen != current {
+                        ui.ctx().set_zoom_factor(chosen as f32 / 100.0);
+                        self.set_ui_scale(chosen as f32 / 100.0);
                     }
                 },
             );
-            ui.end_row();
-
-            ui.label("Multi-pass");
-            egui::ComboBox::from_id_salt("nvenc_multipass")
-                .selected_text(c.nvenc_multipass.label())
-                .width(320.0)
-                .show_ui(ui, |ui| {
-                    for m in NvencMultipass::ALL {
-                        ui.selectable_value(&mut c.nvenc_multipass, m, m.label());
-                    }
-                });
-            ui.end_row();
-
-            ui.label("");
-            ui.checkbox(
-                &mut c.nvenc_spatial_aq,
-                "Spatial adaptive quantization (slightly sharper, about 18% larger files)",
-            );
-            ui.end_row();
         });
+        let c = &mut self.cfg;
+        theme::section(ui, "Behaviour", |ui| {
+            theme::switch_row(ui, "Notifications", "Tell me when a clip is saved", &mut c.notifications);
+            theme::divider(ui);
+            theme::switch_row(
+                ui,
+                "Start recording right away",
+                "Turn the replay buffer on when NimbleClips opens",
+                &mut c.start_buffer_on_launch,
+            );
+            theme::divider(ui);
+            theme::switch_row(ui, "Launch at login", "Open NimbleClips when you sign in", &mut c.launch_on_startup);
+            theme::divider(ui);
+            theme::switch_row(ui, "Start minimized", "Keep the window out of the way", &mut c.start_minimized);
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Settings file: {}", Config::path().display())).small().color(MUTED));
+        if ui.button("Reset all settings to defaults").clicked() {
+            let scale = self.cfg.ui_scale;
+            self.cfg = Config { ui_scale: scale, ..Config::default() };
+        }
     }
 
     fn settings_replay(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Replay buffer");
         let c = &mut self.cfg;
-        egui::Grid::new("replay").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Default clip length");
-            ui.horizontal_wrapped(|ui| {
-                for s in [15, 30, 60, 120, 300, 600] {
-                    ui.selectable_value(&mut c.clip_seconds, s, fmt_secs(s));
-                }
+        theme::section(ui, "Replay buffer", |ui| {
+            theme::row(ui, "Clip length", "How far back a saved clip goes", |ui| {
+                theme::segmented(
+                    ui,
+                    &mut c.clip_seconds,
+                    &[(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")],
+                );
                 ui.add(egui::DragValue::new(&mut c.clip_seconds).range(5..=3600).suffix(" s"));
             });
-            ui.end_row();
-            ui.label("Keep buffer in");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut c.buffer_in_ram, true, "RAM");
-                ui.selectable_value(&mut c.buffer_in_ram, false, "Disk");
+            theme::divider(ui);
+            theme::row(ui, "Keep buffer in", "RAM is kinder to your drive", |ui| {
+                theme::segmented(ui, &mut c.buffer_in_ram, &[(true, "RAM"), (false, "Disk")]);
             });
-            ui.end_row();
-            ui.label("");
             let secs = c.buffer_seconds();
             let mbps = match c.rate_control {
                 RateControl::Bitrate => c.bitrate_kbps as f64 / 1000.0,
@@ -1065,90 +1019,221 @@ impl NimbleClipsApp {
             };
             ui.label(
                 RichText::new(format!(
-                    "Buffer length: {} (the longest clip any hotkey saves). Estimated size: ~{}.",
+                    "Holds {} (the longest clip any hotkey saves), about {}.",
                     fmt_secs(secs),
                     util::human_size((mbps * 1e6 / 8.0 * secs as f64) as u64)
                 ))
-                .weak(),
+                .small()
+                .color(MUTED),
             );
-            ui.end_row();
+        });
+    }
+
+    fn settings_capture(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
+        let c = &mut self.cfg;
+        theme::section(ui, "Picture", |ui| {
+            theme::row(ui, "Capture", "Which screen to record", |ui| {
+                choice_combo(ui, "capture", &mut c.capture_source, sys.map(|s| s.captures.as_slice()));
+            });
+            theme::divider(ui);
+            theme::row(ui, "Resolution", "Lower makes smaller files", |ui| {
+                egui::ComboBox::from_id_salt("res").selected_text(c.resolution.label()).show_ui(ui, |ui| {
+                    for r in Resolution::ALL {
+                        ui.selectable_value(&mut c.resolution, r, r.label());
+                    }
+                });
+            });
+            theme::divider(ui);
+            theme::row(ui, "Frame rate", "Frames per second", |ui| {
+                theme::segmented(ui, &mut c.fps, &[(30, "30"), (60, "60"), (120, "120"), (144, "144")]);
+                ui.add(egui::DragValue::new(&mut c.fps).range(10..=240).suffix(" fps"));
+            });
+            theme::divider(ui);
+            theme::row(ui, "Rate control", "Quality keeps the look steady; bitrate keeps the size steady", |ui| {
+                theme::segmented(
+                    ui,
+                    &mut c.rate_control,
+                    &[(RateControl::Quality, "Quality"), (RateControl::Bitrate, "Bitrate")],
+                );
+            });
+            theme::divider(ui);
+            match c.rate_control {
+                RateControl::Quality => theme::row(ui, "Quality", "Higher means bigger files", |ui| {
+                    let options: Vec<_> = QualityPreset::ALL.iter().map(|q| (*q, q.label())).collect();
+                    theme::segmented(ui, &mut c.quality, &options);
+                }),
+                RateControl::Bitrate => theme::row(ui, "Bitrate", "Data per second of video", |ui| {
+                    ui.add(egui::DragValue::new(&mut c.bitrate_kbps).range(1000..=150_000).speed(100).suffix(" kbps"));
+                }),
+            }
+            theme::divider(ui);
+            theme::switch_row(ui, "Record mouse cursor", "", &mut c.record_cursor);
+        });
+        theme::section(ui, "Format", |ui| {
+            theme::row(ui, "Codec", "Automatic suits most people", |ui| {
+                choice_combo(ui, "codec", &mut c.codec, sys.map(|s| s.codecs.as_slice()));
+            });
+            theme::divider(ui);
+            theme::row(ui, "File type", "MP4 plays everywhere; MKV survives crashes", |ui| {
+                theme::segmented(ui, &mut c.container, &[(Container::Mp4, "MP4"), (Container::Mkv, "MKV")]);
+            });
+            theme::divider(ui);
+            theme::switch_row(ui, "Constant frame rate", "Some video editors need it", &mut c.constant_framerate);
+            theme::divider(ui);
+            theme::row(ui, "Capture backend", "The program that does the recording", |ui| {
+                egui::ComboBox::from_id_salt("backend")
+                    .selected_text(match c.backend {
+                        Backend::Auto => "Automatic",
+                        Backend::Gsr => "gpu-screen-recorder",
+                        Backend::Ffmpeg => "ffmpeg",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut c.backend, Backend::Auto, "Automatic");
+                        if cfg!(target_os = "linux") {
+                            ui.selectable_value(&mut c.backend, Backend::Gsr, "gpu-screen-recorder (X11 + Wayland)");
+                        }
+                        ui.selectable_value(&mut c.backend, Backend::Ffmpeg, "ffmpeg");
+                    });
+            });
+            if let Some(err) = sys.and_then(|s| s.backend_error.as_ref()) {
+                ui.colored_label(RED, err);
+            }
+            if cfg!(windows) {
+                theme::divider(ui);
+                theme::row(ui, "Capture method", "Try GDI if clips come out black", |ui| {
+                    theme::segmented(
+                        ui,
+                        &mut c.windows_capture,
+                        &[(WindowsCapture::Ddagrab, "Desktop Duplication"), (WindowsCapture::Gdigrab, "GDI")],
+                    );
+                });
+            }
+        });
+    }
+
+    fn settings_nvenc(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
+        // Only worth showing where there is an NVIDIA encoder to tune.
+        let nvidia = sys.is_some_and(|s| s.codecs.iter().any(|c| c.label.contains("NVIDIA")));
+        #[cfg(target_os = "linux")]
+        let nvidia = nvidia || crate::recorder::gsr::is_nvidia();
+        if !nvidia {
+            return;
+        }
+        let c = &mut self.cfg;
+        theme::section(ui, "NVIDIA encoder", |ui| {
+            theme::row(ui, "Speed / quality", "Used when recording with NVENC", |ui| {
+                egui::ComboBox::from_id_salt("nvenc_preset")
+                    .selected_text(c.nvenc_preset.label())
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for p in NvencPreset::ALL {
+                            ui.selectable_value(&mut c.nvenc_preset, p, p.label());
+                        }
+                    });
+            });
+            theme::divider(ui);
+            theme::row(ui, "Multi-pass", "More passes use more of the GPU", |ui| {
+                egui::ComboBox::from_id_salt("nvenc_multipass")
+                    .selected_text(c.nvenc_multipass.label())
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for m in NvencMultipass::ALL {
+                            ui.selectable_value(&mut c.nvenc_multipass, m, m.label());
+                        }
+                    });
+            });
+            theme::divider(ui);
+            theme::switch_row(
+                ui,
+                "Spatial adaptive quantization",
+                "Slightly sharper, about 18% larger files",
+                &mut c.nvenc_spatial_aq,
+            );
         });
     }
 
     fn settings_audio(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
-        section(ui, "Audio");
         let mut refresh = false;
         let c = &mut self.cfg;
-        egui::Grid::new("audio").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.checkbox(&mut c.record_system_audio, "System audio");
-            ui.add_enabled_ui(c.record_system_audio, |ui| {
-                choice_combo(ui, "sysaudio", &mut c.system_audio_device, sys.map(|s| s.outputs.as_slice()));
-            });
-            ui.end_row();
-            ui.checkbox(&mut c.record_mic, "Microphone");
-            ui.add_enabled_ui(c.record_mic, |ui| {
-                choice_combo(ui, "mic", &mut c.mic_device, sys.map(|s| s.inputs.as_slice()));
-            });
-            ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut c.separate_audio_tracks, "Separate tracks for system audio and mic")
-                .on_hover_text("Lets you adjust or mute your voice later in a video editor.");
-            ui.end_row();
-            ui.label("App tracks");
-            ui.vertical(|ui| {
-                let Some(playing) = sys.and_then(|s| s.apps.as_ref()) else {
-                    ui.label(RichText::new("Needs gpu-screen-recorder on Linux, or Windows.").weak());
-                    return;
-                };
-                let mut names = c.app_audio_tracks.clone();
-                for app in playing {
-                    if !names.iter().any(|n| n.eq_ignore_ascii_case(app)) {
-                        names.push(app.clone());
-                    }
-                }
-                for name in names {
-                    let mut on = c.app_audio_tracks.iter().any(|a| a.eq_ignore_ascii_case(&name));
-                    if ui.checkbox(&mut on, &name).changed() {
-                        if on {
-                            c.app_audio_tracks.push(name.clone());
-                        } else {
-                            c.app_audio_tracks.retain(|a| !a.eq_ignore_ascii_case(&name));
-                        }
-                    }
-                }
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.new_app).hint_text("App name").desired_width(160.0));
-                    let name = self.new_app.trim().to_string();
-                    if ui.add_enabled(!name.is_empty(), egui::Button::new("Add")).clicked() {
-                        c.app_audio_tracks.push(name);
-                        self.new_app.clear();
-                    }
-                    refresh |= ui.button("Refresh list").clicked();
+        theme::section(ui, "Sources", |ui| {
+            theme::switch_row(ui, "System audio", "Everything you hear", &mut c.record_system_audio);
+            if c.record_system_audio {
+                theme::row(ui, "Output device", "", |ui| {
+                    choice_combo(ui, "sysaudio", &mut c.system_audio_device, sys.map(|s| s.outputs.as_slice()));
                 });
-                ui.label(
-                    RichText::new(
-                        "Each ticked app is recorded on its own track, after system audio and mic, \
-                         and is left out of system audio. Apps appear here while they play sound. \
-                         To record only the ticked apps, untick System audio above.",
-                    )
-                    .weak()
-                    .small(),
-                );
-                #[cfg(windows)]
-                ui.label(
-                    RichText::new("Needs Windows 10 version 2004 or newer. With two or more apps, Windows system sounds are not recorded.")
-                        .weak()
-                        .small(),
-                );
+            }
+            theme::divider(ui);
+            theme::switch_row(ui, "Microphone", "Your voice", &mut c.record_mic);
+            if c.record_mic {
+                theme::row(ui, "Input device", "", |ui| {
+                    choice_combo(ui, "mic", &mut c.mic_device, sys.map(|s| s.inputs.as_slice()));
+                });
+            }
+            theme::divider(ui);
+            theme::switch_row(
+                ui,
+                "Separate tracks for system audio and mic",
+                "Lets you adjust or mute your voice later in a video editor",
+                &mut c.separate_audio_tracks,
+            );
+        });
+        theme::section(ui, "App tracks", |ui| {
+            let Some(playing) = sys.and_then(|s| s.apps.as_ref()) else {
+                ui.label(RichText::new("Needs gpu-screen-recorder on Linux, or Windows.").color(MUTED));
+                return;
+            };
+            ui.label(
+                RichText::new(
+                    "Each app you switch on is recorded on its own track and left out of system audio. \
+                     To record only those apps, turn System audio off.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            #[cfg(windows)]
+            ui.label(
+                RichText::new("Needs Windows 10 version 2004 or newer. With two or more apps, Windows system sounds are not recorded.")
+                    .small()
+                    .color(MUTED),
+            );
+            let mut names = c.app_audio_tracks.clone();
+            for app in playing {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(app)) {
+                    names.push(app.clone());
+                }
+            }
+            if names.is_empty() {
+                ui.label("No apps are playing sound right now.");
+            }
+            for name in names {
+                theme::divider(ui);
+                let mut on = c.app_audio_tracks.iter().any(|a| a.eq_ignore_ascii_case(&name));
+                let before = on;
+                theme::switch_row(ui, &name, "", &mut on);
+                if on != before {
+                    if on {
+                        c.app_audio_tracks.push(name.clone());
+                    } else {
+                        c.app_audio_tracks.retain(|a| !a.eq_ignore_ascii_case(&name));
+                    }
+                }
+            }
+            theme::divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_app).hint_text("App name").desired_width(180.0));
+                let name = self.new_app.trim().to_string();
+                if ui.add_enabled(!name.is_empty(), egui::Button::new("Add")).clicked() {
+                    c.app_audio_tracks.push(name);
+                    self.new_app.clear();
+                }
+                refresh |= ui.button("Refresh list").clicked();
             });
-            ui.end_row();
-            ui.label("Audio codec");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut c.audio_codec, AudioCodec::Aac, "AAC");
-                ui.selectable_value(&mut c.audio_codec, AudioCodec::Opus, "Opus");
+        });
+        theme::section(ui, "Sound quality", |ui| {
+            theme::row(ui, "Audio codec", "AAC plays everywhere", |ui| {
+                theme::segmented(ui, &mut c.audio_codec, &[(AudioCodec::Aac, "AAC"), (AudioCodec::Opus, "Opus")]);
                 ui.add(egui::DragValue::new(&mut c.audio_bitrate_kbps).range(64..=320).suffix(" kbps"));
             });
-            ui.end_row();
         });
         if refresh {
             self.refresh_sysinfo();
@@ -1156,58 +1241,65 @@ impl NimbleClipsApp {
     }
 
     fn settings_hotkeys(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Hotkeys");
-        let color = if self.hotkeys.mode() == Mode::Unavailable { Color32::YELLOW } else { Color32::GRAY };
+        let unavailable = self.hotkeys.mode() == Mode::Unavailable;
+        let color = if unavailable { YELLOW } else { MUTED };
         ui.label(RichText::new(self.hotkeys.status()).color(color));
-        #[cfg(target_os = "linux")]
-        self.hotkey_fallbacks(ui);
-        ui.add_space(4.0);
         let default_secs = self.cfg.clip_seconds;
         let mut remove = None;
         let mut start_capture = None;
-        egui::Grid::new("hotkeys").num_columns(4).spacing([12.0, 6.0]).show(ui, |ui| {
+        theme::section(ui, "Your keys", |ui| {
             for (i, b) in self.cfg.hotkeys.iter_mut().enumerate() {
-                let capturing = self.capture_bind == Some(i);
-                let label = if capturing {
-                    "Press a key… (Esc cancels)".to_string()
-                } else if b.hotkey.is_empty() {
-                    "Not set".into()
-                } else {
-                    b.hotkey.clone()
-                };
-                let btn = egui::Button::new(RichText::new(label).monospace()).min_size(Vec2::new(170.0, 0.0));
-                if ui.add(btn.selected(capturing)).on_hover_text("Click, then press the key combination").clicked() {
-                    start_capture = Some(i);
+                if i > 0 {
+                    theme::divider(ui);
                 }
-                egui::ComboBox::from_id_salt(("action", i)).selected_text(b.action.label(default_secs)).show_ui(
-                    ui,
-                    |ui| {
-                        let is_clip = matches!(b.action, Action::SaveClip { .. });
-                        if ui.selectable_label(is_clip, "Save clip").clicked() && !is_clip {
-                            b.action = Action::SaveClip { seconds: 0 };
-                        }
-                        ui.selectable_value(&mut b.action, Action::Screenshot, "Screenshot");
-                        ui.selectable_value(&mut b.action, Action::ToggleRecording, "Start/stop recording");
-                    },
-                );
-                if let Action::SaveClip { seconds } = &mut b.action {
-                    ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let capturing = self.capture_bind == Some(i);
+                    let label = if capturing {
+                        "Press a key… (Esc cancels)".to_string()
+                    } else if b.hotkey.is_empty() {
+                        "Not set".into()
+                    } else {
+                        b.hotkey.clone()
+                    };
+                    let btn = egui::Button::new(RichText::new(label).monospace()).min_size(Vec2::new(180.0, 0.0));
+                    if ui.add(btn.selected(capturing)).on_hover_text("Click, then press the key combination").clicked()
+                    {
+                        start_capture = Some(i);
+                    }
+                    egui::ComboBox::from_id_salt(("action", i))
+                        .selected_text(b.action.label(default_secs))
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            let is_clip = matches!(b.action, Action::SaveClip { .. });
+                            if ui.selectable_label(is_clip, "Save clip").clicked() && !is_clip {
+                                b.action = Action::SaveClip { seconds: 0 };
+                            }
+                            ui.selectable_value(&mut b.action, Action::Screenshot, "Screenshot");
+                            ui.selectable_value(&mut b.action, Action::ToggleRecording, "Start/stop recording");
+                        });
+                    if let Action::SaveClip { seconds } = &mut b.action {
                         let mut custom = *seconds != 0;
-                        if ui.checkbox(&mut custom, "custom length").changed() {
+                        if ui.checkbox(&mut custom, "Own length").changed() {
                             *seconds = if custom { 60 } else { 0 };
                         }
                         if custom {
                             ui.add(egui::DragValue::new(seconds).range(5..=3600).suffix(" s"));
                         }
-                    });
-                } else {
-                    ui.label("");
-                }
-                if ui.button("Remove").clicked() {
-                    remove = Some(i);
-                }
-                ui.end_row();
+                    }
+                    if ui.button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
             }
+            theme::divider(ui);
+            if ui.button("Add hotkey").clicked() {
+                self.cfg.hotkeys.push(Bind { hotkey: String::new(), action: Action::SaveClip { seconds: 0 } });
+            }
+            ui.label(
+                RichText::new("Tip: give clip keys different lengths, e.g. F8 = 30 s and Shift+F8 = 5 min. Keys like PrintScreen or Mouse4 can be typed into config.toml.")
+                    .small()
+                    .color(MUTED),
+            );
         });
         if let Some(i) = remove {
             self.cfg.hotkeys.remove(i);
@@ -1217,14 +1309,8 @@ impl NimbleClipsApp {
             let live = self.shared.config();
             self.hotkeys.suspend(true, &live.hotkeys);
         }
-        if ui.button("+ Add hotkey").clicked() {
-            self.cfg.hotkeys.push(Bind { hotkey: String::new(), action: Action::SaveClip { seconds: 0 } });
-        }
-        ui.label(
-            RichText::new("Tip: add several clip hotkeys with different lengths, e.g. F8 = 30 s and Shift+F8 = 5 min. Keys like PrintScreen or Mouse4 can be typed into config.toml.")
-                .weak()
-                .small(),
-        );
+        #[cfg(target_os = "linux")]
+        self.hotkey_fallbacks(ui);
     }
 
     /// The two ways to get hotkeys when the desktop can't provide them.
@@ -1233,34 +1319,37 @@ impl NimbleClipsApp {
         use crate::keybinds::{self, Desktop};
         let wayland = util::is_wayland();
         let needed = self.hotkeys.mode() == Mode::Unavailable;
-        egui::CollapsingHeader::new("Other ways to set up hotkeys").default_open(needed).show(ui, |ui| {
-            let desktop = Desktop::current();
-            ui.label(RichText::new(format!("Keybinds in {}", desktop.name())).strong());
-            ui.label(RichText::new(desktop.instructions()).weak());
-            if ui.button("Copy keybinds").clicked() {
-                ui.ctx().copy_text(keybinds::snippet(desktop, &self.cfg.hotkeys, &keybinds::program()));
-                self.toast("Keybinds copied to the clipboard", false);
-            }
-            if !wayland {
-                return;
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Keyboard access").strong());
-            ui.label(
-                RichText::new(
-                    "Lets NimbleClips see your hotkeys directly, on any desktop. It asks for your password once. \
-                     The catch: any program you run could then read your key presses.",
-                )
-                .weak(),
-            );
-            let busy = self.access_busy.load(Ordering::SeqCst);
-            if crate::access::is_granted_by_us() {
-                if ui.add_enabled(!busy, egui::Button::new("Remove keyboard access")).clicked() {
-                    self.change_access(false);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new("Other ways to set up hotkeys").default_open(needed).show(ui, |ui| {
+                let desktop = Desktop::current();
+                ui.label(RichText::new(format!("Keybinds in {}", desktop.name())).strong());
+                ui.label(RichText::new(desktop.instructions()).weak());
+                if ui.button("Copy keybinds").clicked() {
+                    ui.ctx().copy_text(keybinds::snippet(desktop, &self.cfg.hotkeys, &keybinds::program()));
+                    self.toast("Keybinds copied to the clipboard", false);
                 }
-            } else if ui.add_enabled(!busy && needed, egui::Button::new("Allow keyboard access…")).clicked() {
-                self.change_access(true);
-            }
+                if !wayland {
+                    return;
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Keyboard access").strong());
+                ui.label(
+                    RichText::new(
+                        "Lets NimbleClips see your hotkeys directly, on any desktop. It asks for your password once. \
+                     The catch: any program you run could then read your key presses.",
+                    )
+                    .weak(),
+                );
+                let busy = self.access_busy.load(Ordering::SeqCst);
+                if crate::access::is_granted_by_us() {
+                    if ui.add_enabled(!busy, egui::Button::new("Remove keyboard access")).clicked() {
+                        self.change_access(false);
+                    }
+                } else if ui.add_enabled(!busy && needed, egui::Button::new("Allow keyboard access…")).clicked() {
+                    self.change_access(true);
+                }
+            });
         });
     }
 
@@ -1325,53 +1414,92 @@ impl NimbleClipsApp {
     }
 
     fn settings_storage(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Storage");
         let c = &mut self.cfg;
-        egui::Grid::new("storage").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Clips folder");
+        theme::section(ui, "Clips folder", |ui| {
             let mut s = c.output_dir.to_string_lossy().into_owned();
-            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(420.0)).changed() {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut s)
+                        .margin(egui::Margin::symmetric(10, 7))
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
                 c.output_dir = PathBuf::from(s);
             }
-            ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut c.organize_by_game, "Sort clips into a folder per game / app");
-            ui.end_row();
-            ui.label("Storage limit");
-            ui.horizontal(|ui| {
-                let mut on = c.max_storage_gb > 0.0;
-                if ui.checkbox(&mut on, "Delete oldest clips above").changed() {
-                    c.max_storage_gb = if on { 50.0 } else { 0.0 };
-                }
-                if on {
+            theme::divider(ui);
+            theme::switch_row(ui, "Sort by game", "A folder for each game or app", &mut c.organize_by_game);
+        });
+        theme::section(ui, "Space", |ui| {
+            let mut on = c.max_storage_gb > 0.0;
+            let before = on;
+            theme::switch_row(
+                ui,
+                "Limit storage",
+                "Delete the oldest clips when full. Favorites and screenshots are kept.",
+                &mut on,
+            );
+            if on != before {
+                c.max_storage_gb = if on { 50.0 } else { 0.0 };
+            }
+            if on {
+                theme::row(ui, "Limit", "", |ui| {
                     ui.add(egui::DragValue::new(&mut c.max_storage_gb).range(1.0..=10_000.0).suffix(" GB"));
-                    ui.label(RichText::new("(favorites and screenshots are kept)").weak());
-                }
-            });
-            ui.end_row();
+                });
+            }
         });
     }
 
-    fn settings_general(&mut self, ui: &mut egui::Ui) {
-        section(ui, "General");
-        let c = &mut self.cfg;
-        ui.checkbox(&mut c.notifications, "Desktop notification when a clip is saved");
-        ui.checkbox(&mut c.start_buffer_on_launch, "Start the replay buffer when NimbleClips opens");
-        ui.checkbox(&mut c.launch_on_startup, "Launch NimbleClips when I log in");
-        ui.checkbox(&mut c.start_minimized, "Start minimized");
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("Settings file: {}", Config::path().display())).weak().small());
-        let info = self.sysinfo.lock().unwrap().clone();
-        if let Some(i) = info
-            && !i.ffmpeg_found
-        {
+    fn settings_setup(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
+        let Some(sys) = sys else {
+            ui.add(egui::Spinner::new());
+            return;
+        };
+        theme::section(ui, "Results", |ui| {
+            for (i, c) in sys.checks.iter().enumerate() {
+                if i > 0 {
+                    theme::divider(ui);
+                }
+                let (mark, color) = match c.level {
+                    Level::Ok => ("OK", GREEN),
+                    Level::Warn => ("Warning", YELLOW),
+                    Level::Missing => ("Missing", RED),
+                };
+                let (mut mark, mut color, mut detail) = (mark, color, c.detail.clone());
+                // Only the running app knows whether its hotkeys actually got set up.
+                if c.name == "Global hotkeys" {
+                    (mark, color, detail) = match self.hotkeys.mode() {
+                        Mode::Portal => ("OK", GREEN, "provided by your desktop".into()),
+                        Mode::InputDevices => ("OK", GREEN, "reading keyboards directly".into()),
+                        Mode::Global => ("OK", GREEN, "registered with the system".into()),
+                        Mode::Starting => ("Waiting", YELLOW, "waiting for your desktop".into()),
+                        Mode::Unavailable => ("Warning", YELLOW, "not set up; see the Hotkeys tab".into()),
+                    };
+                }
+                ui.horizontal_wrapped(|ui| {
+                    theme::pill(ui, mark, color);
+                    ui.label(RichText::new(c.name).strong().color(STRONG));
+                    ui.label(RichText::new(detail).color(MUTED));
+                });
+                if let Some(fix) = &c.fix {
+                    ui.add(egui::Label::new(RichText::new(fix).monospace()).selectable(true).wrap());
+                }
+            }
+        });
+        if let Some(error) = &sys.backend_error {
+            ui.colored_label(RED, error);
+        }
+        if !sys.ffmpeg_found {
             ui.colored_label(
-                Color32::YELLOW,
+                YELLOW,
                 format!(
                     "ffmpeg not found: thumbnails, trimming and compressing need it. {}",
                     crate::diag::ffmpeg_fix()
                 ),
             );
+        }
+        if ui.button("Check again").clicked() {
+            self.refresh_sysinfo();
         }
     }
 
@@ -1400,17 +1528,12 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         c.organize_by_game = false;
         c.max_storage_gb = 0.0;
         c.clip_seconds = 0;
+        c.ui_scale = 1.0;
         // Hotkeys matter only through the buffer length.
         c.hotkeys.clear();
         c
     };
     strip(a) != strip(b) || a.buffer_seconds() != b.buffer_seconds()
-}
-
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(12.0);
-    ui.label(RichText::new(title).size(17.0).strong());
-    ui.add_space(4.0);
 }
 
 fn choice_combo(ui: &mut egui::Ui, id: &str, value: &mut String, choices: Option<&[Choice]>) {
@@ -1423,7 +1546,7 @@ fn choice_combo(ui: &mut egui::Ui, id: &str, value: &mut String, choices: Option
         .find(|c| &c.id == value)
         .map(|c| c.label.clone())
         .unwrap_or_else(|| if value.is_empty() { "Default".into() } else { format!("{value} (not detected)") });
-    egui::ComboBox::from_id_salt(id).selected_text(truncate(&current, 48)).width(320.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text(truncate(&current, 40)).width(300.0).show_ui(ui, |ui| {
         for c in choices {
             ui.selectable_value(value, c.id.clone(), &c.label);
         }
@@ -1499,55 +1622,81 @@ impl eframe::App for NimbleClipsApp {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        self.sync_zoom(&ctx);
+
+        egui::Panel::top("top").frame(theme::bar()).show(ui, |ui| self.top_bar(ui));
         let setup_needed =
             self.sysinfo.lock().unwrap().as_ref().is_some_and(|s| s.checks.iter().any(|c| c.level == Level::Missing));
-        if setup_needed && self.tab != Tab::Settings {
-            egui::Panel::top("setup").show(ui, |ui| {
+        let no_hotkeys = self.hotkeys.mode() == Mode::Unavailable;
+        if (setup_needed || no_hotkeys) && self.tab != Tab::Settings {
+            let (text, color, page) = if setup_needed {
+                ("Something needed for recording isn't installed.", RED, Page::Check)
+            } else {
+                ("Global hotkeys aren't set up yet.", YELLOW, Page::Hotkeys)
+            };
+            let frame = theme::bar().fill(color.gamma_multiply(0.14));
+            egui::Panel::top("setup").frame(frame).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(RED, "Something needed for recording isn't installed.");
+                    ui.colored_label(color, text);
                     if ui.button("Show how to fix it").clicked() {
                         self.tab = Tab::Settings;
+                        self.page = page;
                     }
                 });
             });
         }
-        let has_bottom = !self.toasts.is_empty()
-            || !self.shared.jobs.lock().unwrap().is_empty()
-            || self.hotkeys.mode() == Mode::Unavailable;
-        if has_bottom {
-            egui::Panel::bottom("bottom").show(ui, |ui| {
-                ui.add_space(4.0);
-                self.bottom_bar(ui);
-                ui.add_space(4.0);
-            });
-        }
+        let side = theme::bar().inner_margin(egui::Margin::symmetric(12, 12));
         match self.tab {
             Tab::Library => {
-                egui::Panel::left("filters").resizable(false).exact_size(190.0).show(ui, |ui| self.library_sidebar(ui));
-                if self.editor.is_some() {
-                    egui::Panel::right("editor").resizable(true).default_size(380.0).min_size(300.0).show(ui, |ui| {
-                        // A panel grows to fit its contents, and the editor sizes itself from
-                        // the panel. Drawing into a child keeps that from feeding back.
-                        let area = ui.available_rect_before_wrap();
-                        ui.allocate_rect(area, egui::Sense::hover());
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-                        child.set_clip_rect(area.expand(4.0).intersect(ui.clip_rect()));
-                        self.editor_panel(&mut child);
-                    });
+                egui::Panel::left("filters")
+                    .resizable(false)
+                    .exact_size(204.0)
+                    .frame(side)
+                    .show(ui, |ui| self.library_sidebar(ui));
+                let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
+                let room = ui.available_width() - CARD_W - 48.0;
+                if self.editor.is_some() && room >= EDITOR_MIN {
+                    egui::Panel::right("editor")
+                        .resizable(true)
+                        .default_size(400.0_f32.min(room))
+                        .size_range(EDITOR_MIN..=room)
+                        .frame(side)
+                        .show(ui, |ui| {
+                            // A panel grows to fit its contents, and the editor sizes itself from
+                            // the panel. Drawing into a child keeps that from feeding back.
+                            let area = ui.available_rect_before_wrap();
+                            ui.allocate_rect(area, egui::Sense::hover());
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                            child.set_clip_rect(area.expand(4.0).intersect(ui.clip_rect()));
+                            self.editor_panel(&mut child);
+                        });
                 }
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.add_space(6.0);
-                    self.library_grid(ui);
+                egui::CentralPanel::default().frame(center).show(ui, |ui| {
+                    // Too narrow for both: the clip takes over until it is closed.
+                    if self.editor.is_some() && room < EDITOR_MIN {
+                        self.editor_panel(ui);
+                    } else {
+                        self.library_grid(ui);
+                    }
                 });
             }
             Tab::Settings => {
-                egui::CentralPanel::default().show(ui, |ui| self.settings(ui));
+                egui::Panel::left("pages").resizable(false).exact_size(204.0).frame(side).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (page, name, _) in Page::ALL {
+                        if theme::nav_item(ui, self.page == page, name, None).clicked() {
+                            self.page = page;
+                        }
+                    }
+                });
+                self.settings(ui);
             }
             Tab::Log => {
-                egui::CentralPanel::default().show(ui, |ui| self.log_tab(ui));
+                let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
+                egui::CentralPanel::default().frame(center).show(ui, |ui| self.log_tab(ui));
             }
         }
+        self.notices(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

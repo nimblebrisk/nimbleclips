@@ -15,6 +15,8 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   encoding. Only encoders that actually work on your machine are listed.
 - **Quality controls:** frame rate, resolution limit (native/1440p/1080p/720p/480p),
   constant quality or constant bitrate, MP4 or MKV.
+- **Interface size:** scale the whole window for high-resolution screens (Settings → General,
+  or Ctrl +/−).
 - **Audio:** system audio and microphone, choice of device, mixed into one track
   or kept on separate tracks. Chosen apps (game, Discord, music…) can each have their
   own track, and compressing can keep the tracks or mix them. Turn **System audio**

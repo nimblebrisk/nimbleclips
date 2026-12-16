@@ -258,6 +258,9 @@ pub struct Config {
     // Hotkeys
     pub hotkeys: Vec<Bind>,
 
+    /// Interface size on top of the system's own scaling; 1.0 = 100%.
+    pub ui_scale: f32,
+
     // Storage
     pub output_dir: PathBuf,
     pub organize_by_game: bool,
@@ -309,6 +312,7 @@ impl Default for Config {
                 Bind { hotkey: "F10".into(), action: Action::Screenshot },
             ],
             output_dir,
+            ui_scale: 1.0,
             organize_by_game: true,
             max_storage_gb: 0.0,
             notifications: true,
