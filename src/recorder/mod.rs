@@ -32,7 +32,10 @@ pub enum Kind {
 }
 
 pub fn gsr_available() -> bool {
-    cfg!(target_os = "linux") && util::has_tool("gpu-screen-recorder", "--version")
+    #[cfg(target_os = "linux")]
+    return gsr::installed().is_some();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 pub fn resolve(cfg: &Config) -> Result<Kind> {
@@ -64,18 +67,10 @@ pub fn start(cfg: &Config, staging: &Path) -> Result<Box<dyn Recorder>> {
                 );
             }
             if !util::has_tool("ffmpeg", "-version") {
-                bail!("ffmpeg was not found. {}", ffmpeg_install_hint());
+                bail!("ffmpeg was not found. {}", crate::diag::ffmpeg_fix());
             }
             Ok(Box::new(ffmpeg::FfmpegRec::start(cfg, staging)?))
         }
-    }
-}
-
-pub fn ffmpeg_install_hint() -> &'static str {
-    if cfg!(windows) {
-        "Install it with `winget install Gyan.FFmpeg`, or put ffmpeg.exe next to nimbleclips.exe."
-    } else {
-        "Install the ffmpeg package from your distro."
     }
 }
 
@@ -97,6 +92,7 @@ pub struct SysInfo {
     pub backend: Option<Kind>,
     pub backend_error: Option<String>,
     pub ffmpeg_found: bool,
+    pub checks: Vec<crate::diag::Check>,
     pub codecs: Vec<Choice>,
     pub captures: Vec<Choice>,
     pub outputs: Vec<Choice>,
@@ -106,6 +102,7 @@ pub struct SysInfo {
 /// Slow (probes encoders): run on a background thread.
 pub fn gather(cfg: &Config) -> SysInfo {
     let mut info = SysInfo { ffmpeg_found: util::has_tool("ffmpeg", "-version"), ..Default::default() };
+    info.checks = crate::diag::run();
     match resolve(cfg) {
         Ok(k) => info.backend = Some(k),
         Err(e) => info.backend_error = Some(format!("{e:#}")),

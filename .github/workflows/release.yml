@@ -11,26 +11,43 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
+          # Built in an old distro so the binary also runs on older glibc (2.35+).
           - os: ubuntu-latest
-            artifact: nimbleclips-linux-x86_64
-            binary: target/release/nimbleclips
+            container: ubuntu:22.04
           - os: windows-latest
-            artifact: nimbleclips-windows-x86_64
-            binary: target/release/nimbleclips.exe
+            container: ""
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     steps:
+      - if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git build-essential pkg-config ffmpeg
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release
       - run: cargo build --release
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T target/release/nimbleclips | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "Needs $newest"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
+          mkdir dist
+          cp target/release/nimbleclips README.md packaging/linux/install.sh packaging/linux/*.desktop dist/
+          tar czf nimbleclips-linux-x86_64.tar.gz -C dist .
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path target/release/nimbleclips.exe, README.md -DestinationPath nimbleclips-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: nimbleclips-${{ runner.os }}
           path: |
-            ${{ matrix.binary }}
-            README.md
+            nimbleclips-linux-x86_64.tar.gz
+            nimbleclips-windows-x86_64.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -38,9 +55,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
-      - run: |
-          (cd nimbleclips-linux-x86_64 && tar czf ../nimbleclips-linux-x86_64.tar.gz .)
-          (cd nimbleclips-windows-x86_64 && zip -r ../nimbleclips-windows-x86_64.zip .)
+        with:
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           draft: true

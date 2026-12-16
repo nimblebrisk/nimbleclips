@@ -5,6 +5,7 @@ use crate::config::{
     Action, AudioCodec, Backend, Bind, Config, Container, NvencMultipass, NvencPreset, QualityPreset, RateControl,
     Resolution, WindowsCapture, fmt_secs,
 };
+use crate::diag::Level;
 use crate::engine::{Cmd, Event, Shared};
 use crate::hotkey::{Hotkey, Hotkeys, Mode};
 use crate::library::{self, Entry, MediaKind};
@@ -772,6 +773,7 @@ impl NimbleClipsApp {
         ui.separator();
         let sys = self.sysinfo.lock().unwrap().clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.settings_setup(ui, sys.as_ref());
             self.settings_capture(ui, sys.as_ref());
             self.settings_nvenc(ui);
             self.settings_replay(ui);
@@ -915,30 +917,67 @@ impl NimbleClipsApp {
         });
     }
 
+    fn settings_setup(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
+        section(ui, "Setup check");
+        let Some(sys) = sys else {
+            ui.add(egui::Spinner::new());
+            return;
+        };
+        for c in &sys.checks {
+            let (mark, color) = match c.level {
+                Level::Ok => ("OK", GREEN),
+                Level::Warn => ("Warning", Color32::YELLOW),
+                Level::Missing => ("Missing", RED),
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(color, mark);
+                ui.label(RichText::new(c.name).strong());
+                ui.label(&c.detail);
+            });
+            if let Some(fix) = &c.fix {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(16.0);
+                    ui.add(egui::Label::new(RichText::new(fix).monospace()).selectable(true));
+                });
+            }
+        }
+        if ui.button("Check again").clicked() {
+            self.refresh_sysinfo();
+        }
+    }
+
     fn settings_nvenc(&mut self, ui: &mut egui::Ui) {
         section(ui, "NVIDIA encoder (NVENC)");
         ui.label(
-            RichText::new("Used when the encoder is NVENC (automatic on NVIDIA GPUs). Other encoders ignore these settings.")
-                .weak()
-                .small(),
+            RichText::new(
+                "Used when the encoder is NVENC (automatic on NVIDIA GPUs). Other encoders ignore these settings.",
+            )
+            .weak()
+            .small(),
         );
         ui.add_space(4.0);
         let c = &mut self.cfg;
         egui::Grid::new("nvenc").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.label("Speed / quality");
-            egui::ComboBox::from_id_salt("nvenc_preset").selected_text(c.nvenc_preset.label()).width(320.0).show_ui(ui, |ui| {
-                for p in NvencPreset::ALL {
-                    ui.selectable_value(&mut c.nvenc_preset, p, p.label());
-                }
-            });
+            egui::ComboBox::from_id_salt("nvenc_preset").selected_text(c.nvenc_preset.label()).width(320.0).show_ui(
+                ui,
+                |ui| {
+                    for p in NvencPreset::ALL {
+                        ui.selectable_value(&mut c.nvenc_preset, p, p.label());
+                    }
+                },
+            );
             ui.end_row();
 
             ui.label("Multi-pass");
-            egui::ComboBox::from_id_salt("nvenc_multipass").selected_text(c.nvenc_multipass.label()).width(320.0).show_ui(ui, |ui| {
-                for m in NvencMultipass::ALL {
-                    ui.selectable_value(&mut c.nvenc_multipass, m, m.label());
-                }
-            });
+            egui::ComboBox::from_id_salt("nvenc_multipass")
+                .selected_text(c.nvenc_multipass.label())
+                .width(320.0)
+                .show_ui(ui, |ui| {
+                    for m in NvencMultipass::ALL {
+                        ui.selectable_value(&mut c.nvenc_multipass, m, m.label());
+                    }
+                });
             ui.end_row();
 
             ui.label("");
@@ -1188,7 +1227,7 @@ impl NimbleClipsApp {
                 Color32::YELLOW,
                 format!(
                     "ffmpeg not found: thumbnails, trimming and compressing need it. {}",
-                    recorder::ffmpeg_install_hint()
+                    crate::diag::ffmpeg_fix()
                 ),
             );
         }
@@ -1315,6 +1354,18 @@ impl eframe::App for NimbleClipsApp {
         }
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        let setup_needed =
+            self.sysinfo.lock().unwrap().as_ref().is_some_and(|s| s.checks.iter().any(|c| c.level == Level::Missing));
+        if setup_needed && self.tab != Tab::Settings {
+            egui::Panel::top("setup").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(RED, "Something needed for recording isn't installed.");
+                    if ui.button("Show how to fix it").clicked() {
+                        self.tab = Tab::Settings;
+                    }
+                });
+            });
+        }
         let has_bottom = !self.toasts.is_empty()
             || !self.shared.jobs.lock().unwrap().is_empty()
             || self.hotkeys.mode == Mode::Unavailable;

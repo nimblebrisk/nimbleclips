@@ -121,7 +121,8 @@ mod imp {
         let info = std::fs::read_to_string(file()).context("NimbleClips is not running")?;
         let (port, token) = info.trim().split_once(' ').context("bad ipc file")?;
         let addr = format!("127.0.0.1:{port}").parse()?;
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).context("NimbleClips is not running")?;
+        let mut s =
+            TcpStream::connect_timeout(&addr, Duration::from_millis(500)).context("NimbleClips is not running")?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         s.write_all(format!("{token} {line}\n").as_bytes())?;
         let mut reply = String::new();

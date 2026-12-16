@@ -4,6 +4,7 @@
 mod app;
 mod appinfo;
 mod config;
+mod diag;
 mod engine;
 mod hotkey;
 mod ipc;
@@ -23,6 +24,7 @@ USAGE:
     nimbleclips screenshot      take a screenshot
     nimbleclips record          start or stop a full recording
     nimbleclips show            bring the window to the front
+    nimbleclips doctor          check that everything needed is installed
 
 The commands talk to the running app, so they can be bound to keys in any
 desktop environment or Wayland compositor.";
@@ -44,6 +46,10 @@ fn main() {
                 }
             }
             return;
+        }
+        Some("doctor") => {
+            attach_console();
+            std::process::exit(if diag::print_report() { 0 } else { 1 });
         }
         Some("-h" | "--help" | "help") => {
             attach_console();
@@ -76,7 +82,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("NimbleClips")
-            .with_app_id("nimbleclips")
+            .with_app_id("io.github.nimblebrisk.nimbleclips")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([820.0, 520.0]),
         ..Default::default()

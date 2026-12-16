@@ -11,16 +11,51 @@ use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 const BIN: &str = "gpu-screen-recorder";
+const FLATPAK_ID: &str = "com.dec05eba.gpu_screen_recorder";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Install {
+    Native,
+    /// Installed from Flathub; run through `flatpak run`.
+    Flatpak,
+}
+
+/// How gpu-screen-recorder is installed, preferring the native package.
+pub fn installed() -> Option<Install> {
+    if util::has_tool(BIN, "--version") {
+        return Some(Install::Native);
+    }
+    let flatpak = util::command("flatpak")
+        .args(["info", FLATPAK_ID])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    flatpak.is_ok_and(|s| s.success()).then_some(Install::Flatpak)
+}
+
+/// A command that runs gpu-screen-recorder, however it is installed.
+fn command_for(install: Option<Install>) -> Command {
+    if install == Some(Install::Flatpak) {
+        let mut c = util::command("flatpak");
+        // Without --die-with-parent the sandboxed recorder would outlive us.
+        c.args(["run", "--die-with-parent", &format!("--command={BIN}"), FLATPAK_ID]);
+        c
+    } else {
+        util::command(BIN)
+    }
+}
 
 /// Keyframe interval passed to gpu-screen-recorder (`-keyint`), in seconds.
 const GSR_KEYINT_SECS: u32 = 2;
 
 pub struct Gsr {
     child: Child,
+    install: Install,
     tail: Tail,
     ipc: Option<PathBuf>,
     capture: String,
@@ -30,7 +65,7 @@ pub struct Gsr {
 }
 
 fn output(args: &[&str]) -> String {
-    util::command(BIN)
+    command_for(installed())
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -113,7 +148,7 @@ fn default_capture() -> String {
 }
 
 fn supports_ipc() -> bool {
-    let help = util::command(BIN).arg("--help").stdin(Stdio::null()).output();
+    let help = command_for(installed()).arg("--help").stdin(Stdio::null()).output();
     help.map(|o| {
         let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
         text.contains("-ipc")
@@ -199,23 +234,25 @@ impl Gsr {
             arg("-restore-portal-session", "yes".into());
         }
         // Sockets left behind by a previous run that was killed (only one NimbleClips runs at a time).
-        let runtime = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+        // The Flatpak sandbox can't see the host's runtime folder, but it can see the cache folder.
+        let runtime = if installed() == Some(Install::Flatpak) {
+            util::cache_dir()
+        } else {
+            dirs::runtime_dir().unwrap_or_else(std::env::temp_dir)
+        };
         for e in std::fs::read_dir(&runtime).into_iter().flatten().flatten() {
             if e.file_name().to_string_lossy().starts_with("nimbleclips-gsr-") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        let ipc = supports_ipc().then(|| {
-            dirs::runtime_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join(format!("nimbleclips-gsr-{}.sock", std::process::id()))
-        });
+        let ipc = supports_ipc().then(|| runtime.join(format!("nimbleclips-gsr-{}.sock", std::process::id())));
         if let Some(p) = &ipc {
             let _ = std::fs::remove_file(p);
             arg("-ipc", p.to_string_lossy().into_owned());
         }
 
-        let mut cmd = util::command(BIN);
+        let install = installed();
+        let mut cmd = command_for(install);
         cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         util::die_with_parent(&mut cmd);
         let mut child = cmd.spawn().context("could not start gpu-screen-recorder")?;
@@ -242,7 +279,16 @@ impl Gsr {
             cfg.fps,
             cfg.buffer_seconds()
         );
-        Ok(Gsr { child, tail, ipc, capture, cursor: cfg.record_cursor, recording: false, desc })
+        Ok(Gsr {
+            child,
+            install: install.unwrap_or(Install::Native),
+            tail,
+            ipc,
+            capture,
+            cursor: cfg.record_cursor,
+            recording: false,
+            desc,
+        })
     }
 
     fn request(&self, name: &str, data: serde_json::Value) -> Result<serde_json::Value> {
@@ -336,7 +382,7 @@ impl Recorder for Gsr {
         let out = staging.join(format!("shot-{}.png", util::timestamp()));
         if self.capture != "portal" {
             // A direct capture: lossless and instant.
-            let status = util::command(BIN)
+            let status = command_for(Some(self.install))
                 .args(["-w", &self.capture, "-cursor", if self.cursor { "yes" } else { "no" }, "-o"])
                 .arg(&out)
                 .stdin(Stdio::null())
@@ -388,7 +434,12 @@ impl Recorder for Gsr {
     }
 
     fn shutdown(&mut self) {
-        self.signal(libc::SIGINT);
+        // Signals sent to `flatpak run` don't reach the sandboxed recorder, so ask it over IPC.
+        if self.install == Install::Flatpak {
+            let _ = self.request("stop", serde_json::Value::Null);
+        } else {
+            self.signal(libc::SIGINT);
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {

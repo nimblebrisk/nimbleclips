@@ -53,6 +53,21 @@ Without gpu-screen-recorder, NimbleClips falls back to ffmpeg, which only works 
 On Windows, NimbleClips captures the screen with ffmpeg's Desktop Duplication grabber,
 and captures system audio and the microphone itself via WASAPI.
 
+## Installing on Linux
+
+Download `nimbleclips-linux-x86_64.tar.gz` from the releases page, extract it, and either run
+`./nimbleclips` directly or install it system-wide:
+
+```sh
+sudo sh install.sh              # remove again with: sudo sh install.sh --uninstall
+```
+
+To see what's missing on your system, run `nimbleclips doctor` or open Settings → Setup check.
+gpu-screen-recorder from Flathub works too:
+`flatpak install flathub com.dec05eba.gpu_screen_recorder`.
+
+The release binary needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later).
+
 ## Hotkeys on Linux Wayland
 
 Wayland doesn't let apps grab keys globally. Pick one of these:

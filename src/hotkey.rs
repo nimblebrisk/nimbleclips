@@ -323,6 +323,12 @@ fn to_global(hk: &Hotkey) -> Option<global_hotkey::hotkey::HotKey> {
     s.parse().ok()
 }
 
+/// Whether keyboards can be read directly (membership in `input`, or per-device access).
+#[cfg(target_os = "linux")]
+pub fn can_read_input_devices() -> bool {
+    input_devices::available()
+}
+
 #[cfg(target_os = "linux")]
 mod input_devices {
     use super::*;
@@ -397,6 +403,10 @@ mod input_devices {
             "Mouse5" => KeyCode::BTN_EXTRA.0,
             _ => return None,
         })
+    }
+
+    pub fn available() -> bool {
+        evdev::enumerate().any(|(_, d)| relevant(&d))
     }
 
     fn relevant(d: &Device) -> bool {
