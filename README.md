@@ -47,8 +47,15 @@ Without gpu-screen-recorder, NimbleClips falls back to ffmpeg, which only works 
 ### Windows
 
 - Windows 10 or 11
-- **ffmpeg 6 or newer**: `winget install Gyan.FFmpeg`, or put `ffmpeg.exe` in the same
-  folder as `nimbleclips.exe`.
+
+Download **`nimbleclips-windows-x86_64-setup.exe`** from the releases page and run it. It
+includes ffmpeg, so there is nothing else to install. The installer isn't code-signed, so
+Windows may show "Windows protected your PC": click **More info**, then **Run anyway**.
+
+Prefer not to install? The `.zip` has the same files; extract it and run `nimbleclips.exe`.
+
+The bundled ffmpeg is the [gyan.dev essentials build](https://www.gyan.dev/ffmpeg/builds/),
+licensed under the GPL v3 (see `ffmpeg-LICENSE.txt` in the install folder).
 
 On Windows, NimbleClips captures the screen with ffmpeg's Desktop Duplication grabber,
 and captures system audio and the microphone itself via WASAPI.

@@ -1,2 +1,4 @@
 /target
 /Compiled Builds/
+/dist-windows/
+/ffmpeg/

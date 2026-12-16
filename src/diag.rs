@@ -58,7 +58,7 @@ fn distro() -> Distro {
 
 pub fn ffmpeg_fix() -> String {
     if cfg!(windows) {
-        return "winget install Gyan.FFmpeg   (or put ffmpeg.exe next to nimbleclips.exe)".into();
+        return "Run the NimbleClips setup file again (it includes ffmpeg), or put ffmpeg.exe next to nimbleclips.exe.".into();
     }
     match distro() {
         Distro::Arch => "sudo pacman -S ffmpeg",

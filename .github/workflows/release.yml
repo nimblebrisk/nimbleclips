@@ -41,13 +41,55 @@ jobs:
           tar czf nimbleclips-linux-x86_64.tar.gz -C dist .
       - name: Package (Windows)
         if: runner.os == 'Windows'
-        run: Compress-Archive -Path target/release/nimbleclips.exe, README.md -DestinationPath nimbleclips-windows-x86_64.zip
+        shell: pwsh
+        env:
+          FFMPEG: ffmpeg-9.1-essentials_build
+          FFMPEG_SHA256: b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/9.1/$env:FFMPEG.zip" -OutFile ffmpeg.zip
+          if ((Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash -ne $env:FFMPEG_SHA256) { throw 'ffmpeg checksum mismatch' }
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
+          New-Item -ItemType Directory dist-windows | Out-Null
+          Copy-Item target/release/nimbleclips.exe, README.md dist-windows
+          Copy-Item "ffmpeg/$env:FFMPEG/bin/ffmpeg.exe" dist-windows
+          # ffmpeg is GPL: ship its license and the notes pointing to its source code.
+          Copy-Item "ffmpeg/$env:FFMPEG/LICENSE" dist-windows/ffmpeg-LICENSE.txt
+          Copy-Item "ffmpeg/$env:FFMPEG/README.txt" dist-windows/ffmpeg-README.txt
+          Compress-Archive -Path dist-windows/* -DestinationPath nimbleclips-windows-x86_64.zip
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & $iscc "/DVersion=$version" packaging\windows\nimbleclips.iss
+          if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
+      - name: Test the installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $quiet = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $p = Start-Process .\nimbleclips-windows-x86_64-setup.exe -ArgumentList $quiet -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          $app = "$env:LOCALAPPDATA\Programs\NimbleClips"
+          # The installed app must find the installed ffmpeg.
+          $p = Start-Process "$app\nimbleclips.exe" -ArgumentList doctor -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'nimbleclips doctor reported something missing' }
+          $encoders = & "$app\ffmpeg.exe" -hide_banner -encoders | Out-String
+          foreach ($e in 'libx264', 'libopus', 'h264_nvenc', 'h264_amf', 'h264_qsv') {
+            if ($encoders -notmatch $e) { throw "bundled ffmpeg lacks $e" }
+          }
+          if ((& "$app\ffmpeg.exe" -hide_banner -filters | Out-String) -notmatch 'ddagrab') { throw 'bundled ffmpeg lacks ddagrab' }
+          Start-Process "$app\unins000.exe" -ArgumentList $quiet -Wait
+          Start-Sleep 5
+          if (Test-Path "$app\nimbleclips.exe") { throw 'uninstall left the app behind' }
       - uses: actions/upload-artifact@v4
         with:
           name: nimbleclips-${{ runner.os }}
           path: |
             nimbleclips-linux-x86_64.tar.gz
             nimbleclips-windows-x86_64.zip
+            nimbleclips-windows-x86_64-setup.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -63,3 +105,4 @@ jobs:
           files: |
             nimbleclips-linux-x86_64.tar.gz
             nimbleclips-windows-x86_64.zip
+            nimbleclips-windows-x86_64-setup.exe
