@@ -100,6 +100,8 @@ mod tests {
             gsr_args(&cfg(true, true, false, &["Discord"])),
             ["app-inverse:Discord|default_input", "app:Discord"]
         );
-        assert_eq!(gsr_args(&cfg(false, false, false, &["Discord"])), ["app:Discord"]);
+        // System audio off: only the ticked apps (and the mic, if on).
+        assert_eq!(gsr_args(&cfg(false, false, false, &["Discord", "Spotify"])), ["app:Discord", "app:Spotify"]);
+        assert_eq!(gsr_args(&cfg(false, true, true, &["Discord"])), ["default_input", "app:Discord"]);
     }
 }

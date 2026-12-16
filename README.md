@@ -17,7 +17,8 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   constant quality or constant bitrate, MP4 or MKV.
 - **Audio:** system audio and microphone, choice of device, mixed into one track
   or kept on separate tracks. Chosen apps (game, Discord, music…) can each have their
-  own track, and compressing can keep the tracks or mix them.
+  own track, and compressing can keep the tracks or mix them. Turn **System audio**
+  off to record only the ticked apps (plus the microphone, if on).
 - **Full recordings:** start/stop a normal recording with a hotkey.
 - **Screenshots:** a hotkey saves a PNG.
 - **Library:** thumbnails, filters (clips / recordings / screenshots / favorites),

@@ -1120,7 +1120,8 @@ impl NimbleClipsApp {
                 ui.label(
                     RichText::new(
                         "Each ticked app is recorded on its own track, after system audio and mic, \
-                         and is left out of system audio. Apps appear here while they play sound.",
+                         and is left out of system audio. Apps appear here while they play sound. \
+                         To record only the ticked apps, untick System audio above.",
                     )
                     .weak()
                     .small(),
