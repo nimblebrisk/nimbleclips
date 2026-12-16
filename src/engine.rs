@@ -1,0 +1,335 @@
+//! The engine thread owns the capture backend and executes commands from the UI,
+//! global hotkeys and the CLI. It runs independently of the window, so hotkeys keep
+//! working while the window is minimized.
+
+use crate::config::Config;
+use crate::library::{self, MediaKind};
+use crate::recorder::{self, Recorder};
+use crate::{appinfo, util};
+use eframe::egui;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cmd {
+    /// Seconds; 0 = default clip length.
+    SaveClip(u32),
+    Screenshot,
+    ToggleRecording,
+    StartBuffer,
+    StopBuffer,
+    /// Restart the backend with the current config.
+    Restart,
+    Show,
+    Ping,
+    Quit,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub running: bool,
+    pub starting: bool,
+    pub recording_since: Option<Instant>,
+    pub description: String,
+    pub error: Option<String>,
+}
+
+pub enum Event {
+    Saved { path: PathBuf, kind: MediaKind },
+    Error(String),
+    Show,
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: u64,
+    pub label: String,
+    pub progress: f32,
+    pub done: bool,
+    pub result: Option<Result<PathBuf, String>>,
+}
+
+pub struct Shared {
+    pub status: Mutex<Status>,
+    pub events: Mutex<Vec<Event>>,
+    pub log: Mutex<VecDeque<String>>,
+    pub backend_log: Mutex<String>,
+    pub config: Mutex<Config>,
+    pub library: Mutex<library::Db>,
+    pub library_dirty: AtomicBool,
+    pub jobs: Mutex<Vec<Job>>,
+    pub ctx: OnceLock<egui::Context>,
+}
+
+impl Shared {
+    pub fn new(config: Config) -> Shared {
+        Shared {
+            status: Default::default(),
+            events: Default::default(),
+            log: Default::default(),
+            backend_log: Default::default(),
+            config: Mutex::new(config),
+            library: Mutex::new(library::Db::load()),
+            library_dirty: AtomicBool::new(true),
+            jobs: Default::default(),
+            ctx: OnceLock::new(),
+        }
+    }
+
+    pub fn repaint(&self) {
+        if let Some(c) = self.ctx.get() {
+            c.request_repaint();
+        }
+    }
+
+    pub fn log(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        eprintln!("{msg}");
+        let mut l = self.log.lock().unwrap();
+        if l.len() > 500 {
+            l.pop_front();
+        }
+        l.push_back(format!("[{}] {msg}", chrono::Local::now().format("%H:%M:%S")));
+        drop(l);
+        self.repaint();
+    }
+
+    pub fn event(&self, e: Event) {
+        self.events.lock().unwrap().push(e);
+        self.repaint();
+    }
+
+    pub fn error(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.log(format!("ERROR: {msg}"));
+        if self.config.lock().unwrap().notifications {
+            util::notify("NimbleClips", msg.lines().next().unwrap_or(""));
+        }
+        self.event(Event::Error(msg));
+    }
+
+    pub fn config(&self) -> Config {
+        self.config.lock().unwrap().clone()
+    }
+
+    fn set_status(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.status.lock().unwrap());
+        self.repaint();
+    }
+}
+
+struct Engine {
+    shared: Arc<Shared>,
+    rec: Option<Box<dyn Recorder>>,
+    /// The user wants the buffer on (so restart it if it crashes).
+    wanted: bool,
+    failures: Vec<Instant>,
+    retry_at: Option<Instant>,
+}
+
+pub fn spawn(shared: Arc<Shared>, rx: Receiver<Cmd>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut e = Engine { shared, rec: None, wanted: false, failures: Vec::new(), retry_at: None };
+        if e.shared.config().start_buffer_on_launch {
+            e.start();
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(cmd) => e.handle(cmd),
+                Err(RecvTimeoutError::Timeout) => e.tick(),
+            }
+        }
+        e.stop();
+    })
+}
+
+impl Engine {
+    fn staging(cfg: &Config) -> PathBuf {
+        cfg.output_dir.join(".staging")
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::SaveClip(secs) => self.save_clip(secs),
+            Cmd::Screenshot => self.screenshot(),
+            Cmd::ToggleRecording => self.toggle_recording(),
+            Cmd::StartBuffer | Cmd::Restart => {
+                self.failures.clear();
+                self.start();
+            }
+            Cmd::StopBuffer => {
+                self.wanted = false;
+                self.stop();
+            }
+            Cmd::Show => self.shared.event(Event::Show),
+            Cmd::Ping | Cmd::Quit => {}
+        }
+    }
+
+    fn start(&mut self) {
+        self.stop();
+        self.wanted = true;
+        self.retry_at = None;
+        let cfg = self.shared.config();
+        self.shared.set_status(|s| {
+            s.starting = true;
+            s.error = None;
+        });
+        self.shared.log("Starting replay buffer…");
+        match recorder::start(&cfg, &Self::staging(&cfg)) {
+            Ok(r) => {
+                let desc = r.describe();
+                self.shared.log(format!("Replay buffer running: {desc}"));
+                self.rec = Some(r);
+                self.shared.set_status(|s| {
+                    s.running = true;
+                    s.starting = false;
+                    s.description = desc;
+                });
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                self.shared.error(format!("Could not start the replay buffer: {msg}"));
+                self.shared.set_status(|s| {
+                    s.running = false;
+                    s.starting = false;
+                    s.error = Some(msg);
+                });
+                self.wanted = false;
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        let Some(mut rec) = self.rec.take() else { return };
+        if self.shared.status.lock().unwrap().recording_since.is_some() {
+            let cfg = self.shared.config();
+            match rec.stop_recording(&Self::staging(&cfg)) {
+                Ok(p) => {
+                    let _ = library::finalize(&self.shared, &p, MediaKind::Recording, "Recording".into());
+                }
+                Err(e) => self.shared.error(format!("Saving the recording failed: {e:#}")),
+            }
+        }
+        rec.shutdown();
+        self.shared.set_status(|s| {
+            s.running = false;
+            s.recording_since = None;
+        });
+        self.shared.log("Replay buffer stopped.");
+    }
+
+    fn tick(&mut self) {
+        if let Some(rec) = &mut self.rec {
+            *self.shared.backend_log.lock().unwrap() = rec.log_tail();
+            if let Err(e) = rec.health() {
+                let msg = format!("{e:#}");
+                self.rec = None;
+                self.shared.set_status(|s| {
+                    s.running = false;
+                    s.recording_since = None;
+                    s.error = Some(msg.clone());
+                });
+                self.shared.error(format!("The replay buffer stopped unexpectedly: {msg}"));
+                // Retry a few times, then give up so a broken setup doesn't loop forever.
+                self.failures.retain(|t| t.elapsed() < Duration::from_secs(120));
+                self.failures.push(Instant::now());
+                if self.wanted && self.failures.len() <= 3 {
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(3));
+                }
+            }
+        }
+        if self.retry_at.is_some_and(|t| Instant::now() >= t) {
+            self.start();
+        }
+    }
+
+    fn require(&mut self) -> Option<&mut Box<dyn Recorder>> {
+        if self.rec.is_none() {
+            self.shared.error("The replay buffer isn't running. Start it first.");
+        }
+        self.rec.as_mut()
+    }
+
+    fn save_clip(&mut self, secs: u32) {
+        let cfg = self.shared.config();
+        let secs = if secs == 0 { cfg.clip_seconds } else { secs };
+        let game = appinfo::focused_app();
+        let staging = Self::staging(&cfg);
+        let Some(rec) = self.require() else { return };
+        let t = Instant::now();
+        match rec.save_clip(secs, &staging) {
+            Ok(raw) => {
+                self.shared.log(format!("Saved {secs} s clip of {game} in {:.1} s", t.elapsed().as_secs_f32()));
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = library::finalize(&shared, &raw, MediaKind::Clip, game) {
+                        shared.error(format!("Could not store the clip: {e:#}"));
+                    }
+                });
+            }
+            Err(e) => self.shared.error(format!("Saving the clip failed: {e:#}")),
+        }
+    }
+
+    fn screenshot(&mut self) {
+        let cfg = self.shared.config();
+        let game = appinfo::focused_app();
+        let staging = Self::staging(&cfg);
+        let Some(rec) = self.require() else { return };
+        match rec.screenshot(&staging) {
+            Ok(raw) => {
+                if let Err(e) = library::finalize(&self.shared, &raw, MediaKind::Screenshot, game) {
+                    self.shared.error(format!("Could not store the screenshot: {e:#}"));
+                }
+            }
+            Err(e) => self.shared.error(format!("Screenshot failed: {e:#}")),
+        }
+    }
+
+    fn toggle_recording(&mut self) {
+        let cfg = self.shared.config();
+        let staging = Self::staging(&cfg);
+        let recording = self.shared.status.lock().unwrap().recording_since.is_some();
+        let game = appinfo::focused_app();
+        let Some(rec) = self.require() else { return };
+        if recording {
+            let r = rec.stop_recording(&staging);
+            self.shared.set_status(|s| s.recording_since = None);
+            match r {
+                Ok(raw) => {
+                    self.shared.log("Recording stopped.");
+                    let shared = self.shared.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = library::finalize(&shared, &raw, MediaKind::Recording, game) {
+                            shared.error(format!("Could not store the recording: {e:#}"));
+                        }
+                    });
+                }
+                Err(e) => self.shared.error(format!("Stopping the recording failed: {e:#}")),
+            }
+        } else {
+            match rec.start_recording(&staging) {
+                Ok(()) => {
+                    self.shared.log("Recording started.");
+                    self.shared.set_status(|s| s.recording_since = Some(Instant::now()));
+                    if cfg.notifications {
+                        util::notify("Recording started", "Press the record hotkey again to stop.");
+                    }
+                }
+                Err(e) => self.shared.error(format!("Starting the recording failed: {e:#}")),
+            }
+        }
+    }
+}
+
+pub fn mark_library_dirty(shared: &Shared) {
+    shared.library_dirty.store(true, Ordering::Relaxed);
+    shared.repaint();
+}

@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: nimbleclips-linux-x86_64
+            binary: target/release/nimbleclips
+          - os: windows-latest
+            artifact: nimbleclips-windows-x86_64
+            binary: target/release/nimbleclips.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.binary }}
+            README.md
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          (cd nimbleclips-linux-x86_64 && tar czf ../nimbleclips-linux-x86_64.tar.gz .)
+          (cd nimbleclips-windows-x86_64 && zip -r ../nimbleclips-windows-x86_64.zip .)
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            nimbleclips-linux-x86_64.tar.gz
+            nimbleclips-windows-x86_64.zip

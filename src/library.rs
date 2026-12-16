@@ -1,0 +1,524 @@
+//! The clip library: where files go, per-file metadata (game, favorite), storage
+//! limits, and the trim / compress jobs.
+
+use crate::engine::{Event, Job, Shared, mark_library_dirty};
+use crate::util;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKind {
+    Clip,
+    Recording,
+    Screenshot,
+}
+
+impl MediaKind {
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Clip => "Clips",
+            Self::Recording => "Recordings",
+            Self::Screenshot => "Screenshots",
+        }
+    }
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Clip => "Clip",
+            Self::Recording => "Recording",
+            Self::Screenshot => "Screenshot",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Meta {
+    pub game: Option<String>,
+    pub favorite: bool,
+    pub kind: Option<MediaKind>,
+    pub duration: Option<f64>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Db {
+    items: HashMap<String, Meta>,
+}
+
+fn key(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+impl Db {
+    fn path() -> PathBuf {
+        util::data_dir().join("library.json")
+    }
+    pub fn load() -> Db {
+        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    pub fn save(&self) {
+        if let Ok(json) = serde_json::to_vec(self) {
+            let _ = std::fs::write(Self::path(), json);
+        }
+    }
+    pub fn get(&self, p: &Path) -> Meta {
+        self.items.get(&key(p)).cloned().unwrap_or_default()
+    }
+    pub fn update(&mut self, p: &Path, f: impl FnOnce(&mut Meta)) {
+        f(self.items.entry(key(p)).or_default());
+        self.save();
+    }
+    pub fn rename(&mut self, from: &Path, to: &Path) {
+        if let Some(m) = self.items.remove(&key(from)) {
+            self.items.insert(key(to), m);
+            self.save();
+        }
+    }
+    pub fn remove(&mut self, p: &Path) {
+        if self.items.remove(&key(p)).is_some() {
+            self.save();
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub game: String,
+    pub size: u64,
+    pub modified: SystemTime,
+    pub favorite: bool,
+    pub duration: Option<f64>,
+}
+
+impl Entry {
+    pub fn name(&self) -> String {
+        self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+}
+
+fn media_kind_of(path: &Path) -> Option<MediaKind> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "mkv" | "mov" | "webm" => Some(MediaKind::Clip),
+        "png" | "jpg" | "jpeg" => Some(MediaKind::Screenshot),
+        _ => None,
+    }
+}
+
+/// Every clip, recording and screenshot under `root`, newest first.
+pub fn scan(root: &Path, db: &Db) -> Vec<Entry> {
+    let mut out = Vec::new();
+    fn walk(dir: &Path, root: &Path, depth: u32, db: &Db, out: &mut Vec<Entry>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                if depth < 3 {
+                    walk(&path, root, depth + 1, db, out);
+                }
+                continue;
+            }
+            let Some(by_ext) = media_kind_of(&path) else { continue };
+            let m = db.get(&path);
+            let top = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|r| r.components().next())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
+            let kind = m.kind.unwrap_or(match (by_ext, top.as_deref()) {
+                (MediaKind::Screenshot, _) => MediaKind::Screenshot,
+                (_, Some("Recordings")) => MediaKind::Recording,
+                _ => MediaKind::Clip,
+            });
+            let folder_game = path
+                .parent()
+                .filter(|p| *p != root)
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !["Clips", "Recordings", "Screenshots"].contains(&n.as_str()));
+            out.push(Entry {
+                kind,
+                game: m.game.or(folder_game).unwrap_or_default(),
+                size: meta.len(),
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                favorite: m.favorite,
+                duration: m.duration,
+                path,
+            });
+        }
+    }
+    walk(root, root, 0, db, &mut out);
+    out.sort_by_key(|e| std::cmp::Reverse(e.modified));
+    out
+}
+
+/// Move a freshly captured file into the library, tag it, notify, and enforce limits.
+pub fn finalize(shared: &Arc<Shared>, raw: &Path, kind: MediaKind, game: String) -> Result<PathBuf> {
+    let cfg = shared.config();
+    let game_dir = util::sanitize(&game);
+    let mut dir = cfg.output_dir.join(kind.folder());
+    if cfg.organize_by_game && kind != MediaKind::Recording {
+        dir = dir.join(&game_dir);
+    }
+    let ext = raw.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let dest = util::unique_path(&dir, &format!("{game_dir} {}", util::timestamp()), ext);
+    util::move_file(raw, &dest)?;
+    shared.library.lock().unwrap().update(&dest, |m| {
+        m.kind = Some(kind);
+        m.game = Some(game.clone());
+    });
+    shared.log(format!("{} saved: {}", kind.noun(), dest.display()));
+    if cfg.notifications {
+        util::notify(&format!("{} saved", kind.noun()), &dest.file_name().unwrap_or_default().to_string_lossy());
+    }
+    enforce_storage_limit(shared);
+    mark_library_dirty(shared);
+    shared.event(Event::Saved { path: dest.clone(), kind });
+    Ok(dest)
+}
+
+/// Delete the oldest non-favorite videos until the library fits the size limit.
+pub fn enforce_storage_limit(shared: &Shared) {
+    let cfg = shared.config();
+    if cfg.max_storage_gb <= 0.0 {
+        return;
+    }
+    let limit = (cfg.max_storage_gb as f64 * 1e9) as u64;
+    let entries = scan(&cfg.output_dir, &shared.library.lock().unwrap());
+    let mut total: u64 = entries.iter().map(|e| e.size).sum();
+    for e in entries.iter().rev() {
+        if total <= limit {
+            break;
+        }
+        if e.favorite || e.kind == MediaKind::Screenshot {
+            continue;
+        }
+        if std::fs::remove_file(&e.path).is_ok() {
+            total = total.saturating_sub(e.size);
+            shared.library.lock().unwrap().remove(&e.path);
+            shared.log(format!("Storage limit: deleted {}", e.path.display()));
+        }
+    }
+}
+
+pub fn delete(shared: &Shared, path: &Path) -> Result<()> {
+    std::fs::remove_file(path).with_context(|| format!("deleting {}", path.display()))?;
+    shared.library.lock().unwrap().remove(path);
+    mark_library_dirty(shared);
+    Ok(())
+}
+
+pub fn rename(shared: &Shared, path: &Path, new_stem: &str) -> Result<PathBuf> {
+    let stem = util::sanitize(new_stem);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let dest = path.with_file_name(format!("{stem}.{ext}"));
+    if dest == path {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        bail!("a file named {stem}.{ext} already exists");
+    }
+    std::fs::rename(path, &dest)?;
+    shared.library.lock().unwrap().rename(path, &dest);
+    mark_library_dirty(shared);
+    Ok(dest)
+}
+
+// ---------------------------------------------------------------- jobs
+
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+
+fn new_job(shared: &Shared, label: String) -> u64 {
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+    shared.jobs.lock().unwrap().push(Job { id, label, progress: 0.0, done: false, result: None });
+    shared.repaint();
+    id
+}
+
+fn set_progress(shared: &Shared, id: u64, p: f32) {
+    if let Some(j) = shared.jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
+        j.progress = p.clamp(0.0, 1.0);
+    }
+    shared.repaint();
+}
+
+fn finish_job(shared: &Shared, id: u64, r: Result<PathBuf>) {
+    match &r {
+        Ok(p) => shared.log(format!("Exported {}", p.display())),
+        Err(e) => shared.error(format!("Export failed: {e:#}")),
+    }
+    if let Some(j) = shared.jobs.lock().unwrap().iter_mut().find(|j| j.id == id) {
+        j.done = true;
+        j.progress = 1.0;
+        j.result = Some(r.map_err(|e| format!("{e:#}")));
+    }
+    mark_library_dirty(shared);
+}
+
+/// Run ffmpeg, mapping its progress output onto [base, base+span] of the job.
+fn run_ffmpeg_progress(shared: &Shared, id: u64, args: &[String], duration: f64, base: f32, span: f32) -> Result<()> {
+    let mut child = util::command("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not start ffmpeg")?;
+    let tail: util::Tail = Default::default();
+    util::keep_tail(child.stderr.take().unwrap(), tail.clone());
+    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok())
+            && duration > 0.0
+        {
+            set_progress(shared, id, base + span * (us / 1e6 / duration) as f32);
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("ffmpeg failed: {}", util::tail_string(&tail, 5));
+    }
+    Ok(())
+}
+
+fn copy_meta(shared: &Shared, from: &Path, to: &Path) {
+    let m = shared.library.lock().unwrap().get(from);
+    shared.library.lock().unwrap().update(to, |n| {
+        n.game = m.game;
+        n.kind = m.kind;
+        n.duration = None;
+    });
+}
+
+/// Cut [start, end]. `precise` re-encodes (frame-accurate); otherwise cuts at keyframes instantly.
+/// `replace` overwrites the original.
+pub fn spawn_trim(shared: Arc<Shared>, src: PathBuf, start: f64, end: f64, precise: bool, replace: bool) {
+    let id = new_job(&shared, format!("Trimming {}", src.file_name().unwrap_or_default().to_string_lossy()));
+    std::thread::spawn(move || {
+        let r = (|| -> Result<PathBuf> {
+            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_string();
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = src.parent().context("no parent folder")?;
+            let out = if replace {
+                dir.join(format!(".{stem}.trim.{ext}"))
+            } else {
+                util::unique_path(dir, &format!("{stem} (trimmed)"), &ext)
+            };
+            let dur = (end - start).max(0.1);
+            let mut args: Vec<String> = vec![
+                "-ss".into(),
+                format!("{start:.3}"),
+                "-i".into(),
+                src.to_string_lossy().into(),
+                "-t".into(),
+                format!("{dur:.3}"),
+                "-map".into(),
+                "0:v".into(),
+                "-map".into(),
+                "0:a?".into(),
+            ];
+            if precise {
+                args.extend(
+                    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k"]
+                        .map(String::from),
+                );
+            } else {
+                args.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(String::from));
+            }
+            if ext == "mp4" || ext == "mov" {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+            args.push(out.to_string_lossy().into());
+            run_ffmpeg_progress(&shared, id, &args, dur, 0.0, 1.0)?;
+            if replace {
+                std::fs::rename(&out, &src)?;
+                shared.library.lock().unwrap().update(&src, |m| m.duration = None);
+                Ok(src.clone())
+            } else {
+                copy_meta(&shared, &src, &out);
+                Ok(out)
+            }
+        })();
+        finish_job(&shared, id, r);
+    });
+}
+
+/// Re-encode to fit in `target_mb` megabytes (two-pass H.264), mixing all audio tracks
+/// into one: ready to upload to chat apps with size limits.
+pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64) {
+    let id = new_job(
+        &shared,
+        format!("Compressing {} to {target_mb} MB", src.file_name().unwrap_or_default().to_string_lossy()),
+    );
+    std::thread::spawn(move || {
+        let r = (|| -> Result<PathBuf> {
+            let info = util::probe(&src)?;
+            if info.duration <= 0.0 {
+                bail!("could not read the clip's duration");
+            }
+            // Leave ~5% for container overhead.
+            let total_kbps = target_mb * 8388.608 / info.duration * 0.95; // MiB -> kbit
+            let audio_kbps = if info.audio_streams > 0 { 128.0 } else { 0.0 };
+            let video_kbps = (total_kbps - audio_kbps).max(100.0);
+            let height = if video_kbps < 1000.0 {
+                480
+            } else if video_kbps < 2500.0 {
+                720
+            } else {
+                1080
+            }
+            .min(if info.height > 0 { info.height } else { 1080 });
+
+            let video_graph = format!("[0:v:0]scale=-2:{height}[v]");
+            let mut graph = video_graph.clone();
+            let audio_map = match info.audio_streams {
+                0 => None,
+                1 => Some("0:a:0".to_string()),
+                n => {
+                    let ins: String = (0..n).map(|i| format!("[0:a:{i}]")).collect();
+                    graph.push_str(&format!(";{ins}amix=inputs={n}:normalize=0[a]"));
+                    Some("[a]".to_string())
+                }
+            };
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = src.parent().context("no parent folder")?;
+            let out = util::unique_path(dir, &format!("{stem} ({target_mb} MB)"), "mp4");
+            let passlog = util::cache_dir().join(format!("pass-{id}"));
+            let vb = format!("{}k", video_kbps as u32);
+            // Pass 1 only analyses video, so it gets the video part of the graph.
+            let common = |pass: &str| -> Vec<String> {
+                let g = if pass == "1" { video_graph.clone() } else { graph.clone() };
+                vec![
+                    "-i".into(),
+                    src.to_string_lossy().into(),
+                    "-filter_complex".into(),
+                    g,
+                    "-map".into(),
+                    "[v]".into(),
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-preset".into(),
+                    "medium".into(),
+                    "-b:v".into(),
+                    vb.clone(),
+                    "-pass".into(),
+                    pass.into(),
+                    "-passlogfile".into(),
+                    passlog.to_string_lossy().into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                ]
+            };
+            let mut p1 = common("1");
+            p1.extend(["-an", "-f", "null", "-"].map(String::from));
+            run_ffmpeg_progress(&shared, id, &p1, info.duration, 0.0, 0.5)?;
+            let mut p2 = common("2");
+            if let Some(a) = audio_map {
+                p2.extend(["-map".into(), a, "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+            }
+            p2.extend(["-movflags".into(), "+faststart".into(), out.to_string_lossy().into()]);
+            let r = run_ffmpeg_progress(&shared, id, &p2, info.duration, 0.5, 0.5);
+            for suffix in ["-0.log", "-0.log.mbtree"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", passlog.display()));
+            }
+            r?;
+            copy_meta(&shared, &src, &out);
+            Ok(out)
+        })();
+        finish_job(&shared, id, r);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn wait_jobs(shared: &Shared) -> Vec<Job> {
+        for _ in 0..600 {
+            let jobs = shared.jobs.lock().unwrap().clone();
+            if !jobs.is_empty() && jobs.iter().all(|j| j.done) {
+                return jobs;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("jobs did not finish");
+    }
+
+    /// Needs ffmpeg with libx264; skipped when ffmpeg is missing.
+    #[test]
+    fn trim_and_compress() {
+        if !util::has_tool("ffmpeg", "-version") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nimbleclips-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.mp4");
+        // 10 s, two audio tracks, like a clip with separate system/mic audio.
+        util::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=30:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:d=10",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "60",
+            "-c:a",
+            "aac",
+            &src.to_string_lossy(),
+        ])
+        .unwrap();
+        let shared =
+            Arc::new(Shared::new(Config { output_dir: dir.clone(), notifications: false, ..Config::default() }));
+
+        spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, false, false);
+        spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, true, false);
+        spawn_compress(shared.clone(), src.clone(), 1.0);
+        let jobs = wait_jobs(&shared);
+        let outputs: Vec<PathBuf> = jobs.iter().map(|j| j.result.clone().unwrap().unwrap()).collect();
+
+        let fast = util::probe(&outputs[0]).unwrap();
+        assert!((fast.duration - 4.0).abs() < 2.1, "keyframe trim: {}", fast.duration);
+        assert_eq!(fast.audio_streams, 2);
+        let precise = util::probe(&outputs[1]).unwrap();
+        assert!((precise.duration - 4.0).abs() < 0.2, "precise trim: {}", precise.duration);
+        let small = util::probe(&outputs[2]).unwrap();
+        assert_eq!(small.audio_streams, 1, "audio tracks are mixed down");
+        let size = std::fs::metadata(&outputs[2]).unwrap().len();
+        assert!(size <= 1024 * 1024, "compressed to {size} bytes");
+
+        // Replace in place.
+        spawn_trim(shared.clone(), src.clone(), 0.0, 5.0, true, true);
+        wait_jobs(&shared);
+        assert!((util::probe(&src).unwrap().duration - 5.0).abs() < 0.2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

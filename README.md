@@ -1,0 +1,113 @@
+# NimbleClips
+
+A lightweight replay-buffer nimbleclips for games and the desktop, written in Rust.
+It keeps the last few seconds or minutes of your screen in memory, and saves
+them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and **Windows**.
+
+## Features
+
+- **Instant replay:** save the last N seconds with a hotkey. The default length
+  can be anything from 5 seconds to an hour, and you can add extra hotkeys with
+  their own lengths (e.g. F8 = 30 s, Shift+F8 = 5 min).
+- **Adjustable hotkeys:** click a binding in Settings and press a key combination.
+  Mouse side buttons (Mouse4/Mouse5) work on Linux.
+- **Codec selector:** H.264, HEVC and AV1 on NVIDIA / AMD / Intel GPUs, or CPU
+  encoding. Only encoders that actually work on your machine are listed.
+- **Quality controls:** frame rate, resolution limit (native/1440p/1080p/720p/480p),
+  constant quality or constant bitrate, MP4 or MKV.
+- **Audio:** system audio and microphone, choice of device, mixed into one track
+  or kept on separate tracks.
+- **Full recordings:** start/stop a normal recording with a hotkey.
+- **Screenshots:** a hotkey saves a PNG.
+- **Library:** thumbnails, filters (clips / recordings / screenshots / favorites),
+  search, grouping by game. Clips are tagged with the focused app and can be
+  sorted into a folder per game.
+- **Editor:** trim (instantly at keyframes or frame-accurately), rename,
+  favorite, delete, and **compress to a size limit** (8/10/25/50 MB…) for
+  chat apps with upload limits.
+- **Storage limit:** optionally delete the oldest clips past N GB (favorites
+  are kept).
+- Desktop notifications, launch at login, start minimized.
+- **CLI control:** `nimbleclips save`, `nimbleclips save 300`, `nimbleclips screenshot`,
+  `nimbleclips record`. Bind these in any desktop environment.
+
+Everything is local: nothing is uploaded anywhere.
+
+## Requirements
+
+### Linux
+
+| Needed | Why | Install |
+| --- | --- | --- |
+| [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) | Screen capture on X11 **and Wayland** with any GPU | Arch: `pacman -S gpu-screen-recorder`. Other distros: see its page (the *native* package, not the Flatpak) |
+| ffmpeg | Thumbnails, trimming, compressing | `ffmpeg` from your distro |
+
+Without gpu-screen-recorder, NimbleClips falls back to ffmpeg, which only works on X11.
+
+### Windows
+
+- Windows 10 or 11
+- **ffmpeg 6 or newer**: `winget install Gyan.FFmpeg`, or put `ffmpeg.exe` in the same
+  folder as `nimbleclips.exe`.
+
+On Windows, NimbleClips captures the screen with ffmpeg's Desktop Duplication grabber,
+and captures system audio and the microphone itself via WASAPI.
+
+## Hotkeys on Linux Wayland
+
+Wayland doesn't let apps grab keys globally. Pick one of these:
+
+1. **Read input devices directly** (works with every compositor, including Mouse4/5):
+   ```sh
+   sudo usermod -aG input $USER   # then log out and back in
+   ```
+   Note: any program in the `input` group can read your keyboard.
+2. **Bind keys in your compositor** to NimbleClips's commands:
+   - niri (`~/.config/niri/config.kdl`, in `binds { }`):
+     ```kdl
+     F8 { spawn "nimbleclips" "save"; }
+     Shift+F8 { spawn "nimbleclips" "save" "300"; }
+     F10 { spawn "nimbleclips" "screenshot"; }
+     ```
+   - Hyprland: `bind = , F8, exec, nimbleclips save`
+   - Sway: `bindsym F8 exec nimbleclips save`
+   - KDE / GNOME: Settings → Keyboard → Custom Shortcuts → command `nimbleclips save`
+
+On X11 and Windows, hotkeys work out of the box.
+
+## Building
+
+```sh
+cargo build --release
+# binary: target/release/nimbleclips (Linux) or target\release\nimbleclips.exe (Windows)
+```
+
+Rust 1.85 or newer. On Linux, you can install it for your user with:
+
+```sh
+install -Dm755 target/release/nimbleclips ~/.local/bin/nimbleclips
+```
+
+Pushing a tag like `v0.1.0` to GitHub makes the included workflow build Linux and
+Windows binaries and attach them to a release.
+
+## Where things are
+
+| | Linux | Windows |
+| --- | --- | --- |
+| Settings | `~/.config/nimbleclips/config.toml` | `%APPDATA%\nimbleclips\config.toml` |
+| Clips (default) | `~/Videos/NimbleClips` | `Videos\NimbleClips` |
+| Library data | `~/.local/share/nimbleclips` | `%LOCALAPPDATA%\nimbleclips` |
+| Thumbnails | `~/.cache/nimbleclips` | `%LOCALAPPDATA%\nimbleclips` |
+
+## Troubleshooting
+
+- **The Log tab** shows NimbleClips's messages and the capture process's output. Start there.
+- **"Wayland needs gpu-screen-recorder"**: install it (see above).
+- **A screen-share dialog appears on start (Wayland):** that's the portal capture mode.
+  Pick a monitor in Settings → Capture to avoid it. Monitor capture needs
+  gpu-screen-recorder's `gsr-kms-server` helper, which its package sets up.
+- **Windows: black video in fullscreen games:** try Settings → Capture method → GDI,
+  or run the game in borderless windowed mode.
+- **Choppy clips:** lower the frame rate or resolution, or pick a GPU encoder
+  instead of a CPU one.
