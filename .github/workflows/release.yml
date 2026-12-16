@@ -73,6 +73,8 @@ jobs:
           $p = Start-Process .\nimbleclips-windows-x86_64-setup.exe -ArgumentList $quiet -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
           $app = "$env:LOCALAPPDATA\Programs\NimbleClips"
+          $key = 'HKCU:\Software\Classes\AppUserModelId\io.github.nimblebrisk.nimbleclips'
+          if ((Get-ItemProperty $key).DisplayName -ne 'NimbleClips') { throw 'notification name not registered' }
           # The installed app must find the installed ffmpeg.
           $p = Start-Process "$app\nimbleclips.exe" -ArgumentList doctor -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw 'nimbleclips doctor reported something missing' }
@@ -84,6 +86,7 @@ jobs:
           Start-Process "$app\unins000.exe" -ArgumentList $quiet -Wait
           Start-Sleep 5
           if (Test-Path "$app\nimbleclips.exe") { throw 'uninstall left the app behind' }
+          if (Test-Path $key) { throw 'uninstall left the notification name behind' }
       - uses: actions/upload-artifact@v4
         with:
           name: nimbleclips-${{ runner.os }}

@@ -362,12 +362,11 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 pub fn notify(summary: &str, body: &str) {
     let (summary, body) = (summary.to_string(), body.to_string());
     std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new()
-            .appname("NimbleClips")
-            .summary(&summary)
-            .body(&body)
-            .timeout(notify_rust::Timeout::Milliseconds(4000))
-            .show();
+        let mut n = notify_rust::Notification::new();
+        n.appname("NimbleClips").summary(&summary).body(&body).timeout(notify_rust::Timeout::Milliseconds(4000));
+        #[cfg(windows)]
+        n.app_id(crate::appid::ID);
+        let _ = n.show();
     });
 }
 

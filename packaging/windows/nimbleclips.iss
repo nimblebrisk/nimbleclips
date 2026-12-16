@@ -29,12 +29,16 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Source: "..\..\dist-windows\*"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\NimbleClips"; Filename: "{app}\nimbleclips.exe"
-Name: "{autodesktop}\NimbleClips"; Filename: "{app}\nimbleclips.exe"; Tasks: desktopicon
+; The AppUserModelID must match src/appid.rs.
+Name: "{autoprograms}\NimbleClips"; Filename: "{app}\nimbleclips.exe"; AppUserModelID: "io.github.nimblebrisk.nimbleclips"
+Name: "{autodesktop}\NimbleClips"; Filename: "{app}\nimbleclips.exe"; AppUserModelID: "io.github.nimblebrisk.nimbleclips"; Tasks: desktopicon
 
 [Registry]
 ; Remove the "launch at login" entry (created from the app's settings) on uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "NimbleClips"; Flags: dontcreatekey uninsdeletevalue
+
+; The name shown on notifications.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\io.github.nimblebrisk.nimbleclips"; ValueType: string; ValueName: "DisplayName"; ValueData: "NimbleClips"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\nimbleclips.exe"; Description: "Start NimbleClips"; Flags: nowait postinstall skipifsilent

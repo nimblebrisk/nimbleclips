@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 mod access;
 mod app;
+#[cfg(windows)]
+mod appid;
 mod appinfo;
 mod config;
 mod diag;
@@ -70,6 +72,8 @@ fn main() {
         _ => {}
     }
     let minimized = args.iter().any(|a| a == "--minimized");
+    #[cfg(windows)]
+    appid::register();
 
     let (tx, rx) = std::sync::mpsc::channel();
     if let Err(e) = ipc::start_server(tx.clone()) {
