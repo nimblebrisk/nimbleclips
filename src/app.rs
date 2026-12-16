@@ -614,11 +614,15 @@ impl NimbleClipsApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.heading(truncate(&ed.path.file_stem().unwrap_or_default().to_string_lossy(), 34));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {
                         close = true;
                     }
+                    // The title takes what is left of the row, shortened to fit.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = ed.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                        ui.add(egui::Label::new(RichText::new(title).heading()).truncate());
+                    });
                 });
             });
             let meta = shared.library.lock().unwrap().get(&ed.path);
@@ -737,16 +741,20 @@ impl NimbleClipsApp {
             ui.separator();
             ui.label(RichText::new("Rename").strong());
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut ed.rename).desired_width(ui.available_width() - 70.0));
-                if ui.button("Rename").clicked() {
-                    match library::rename(&shared, &ed.path, &ed.rename) {
-                        Ok(p) => {
-                            ed.path = p;
-                            rescan = true;
+                // The button goes in first, so the text box gets exactly what is left.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clicked = ui.button("Rename").clicked();
+                    ui.add(egui::TextEdit::singleline(&mut ed.rename).desired_width(f32::INFINITY));
+                    if clicked {
+                        match library::rename(&shared, &ed.path, &ed.rename) {
+                            Ok(p) => {
+                                ed.path = p;
+                                rescan = true;
+                            }
+                            Err(e) => shared.error(format!("{e:#}")),
                         }
-                        Err(e) => shared.error(format!("{e:#}")),
                     }
-                }
+                });
             });
             ui.add_space(10.0);
             let label = if ed.confirm_delete { "Click again to delete permanently" } else { "Delete" };
@@ -1518,11 +1526,15 @@ impl eframe::App for NimbleClipsApp {
             Tab::Library => {
                 egui::Panel::left("filters").resizable(false).exact_size(190.0).show(ui, |ui| self.library_sidebar(ui));
                 if self.editor.is_some() {
-                    egui::Panel::right("editor")
-                        .resizable(true)
-                        .default_size(380.0)
-                        .min_size(300.0)
-                        .show(ui, |ui| self.editor_panel(ui));
+                    egui::Panel::right("editor").resizable(true).default_size(380.0).min_size(300.0).show(ui, |ui| {
+                        // A panel grows to fit its contents, and the editor sizes itself from
+                        // the panel. Drawing into a child keeps that from feeding back.
+                        let area = ui.available_rect_before_wrap();
+                        ui.allocate_rect(area, egui::Sense::hover());
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                        child.set_clip_rect(area.expand(4.0).intersect(ui.clip_rect()));
+                        self.editor_panel(&mut child);
+                    });
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
                     ui.add_space(6.0);
