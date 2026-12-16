@@ -354,9 +354,9 @@ pub fn spawn_trim(shared: Arc<Shared>, src: PathBuf, start: f64, end: f64, preci
     });
 }
 
-/// Re-encode to fit in `target_mb` megabytes (two-pass H.264), mixing all audio tracks
-/// into one: ready to upload to chat apps with size limits.
-pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64) {
+/// Re-encode to fit in `target_mb` megabytes (two-pass H.264), ready to upload to chat
+/// apps with size limits. Audio tracks are mixed into one unless `keep_tracks` is set.
+pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64, keep_tracks: bool) {
     let id = new_job(
         &shared,
         format!("Compressing {} to {target_mb} MB", src.file_name().unwrap_or_default().to_string_lossy()),
@@ -369,8 +369,13 @@ pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64) {
             }
             // Leave ~5% for container overhead.
             let total_kbps = target_mb * 8388.608 / info.duration * 0.95; // MiB -> kbit
-            let audio_kbps = if info.audio_streams > 0 { 128.0 } else { 0.0 };
-            let video_kbps = (total_kbps - audio_kbps).max(100.0);
+            let out_tracks = if keep_tracks { info.audio_streams } else { info.audio_streams.min(1) };
+            // Several tracks share at most a quarter of the budget, so the video stays watchable.
+            let track_kbps = match out_tracks {
+                0 | 1 => 128.0,
+                n => (total_kbps * 0.25 / n as f64).clamp(48.0, 128.0).floor(),
+            };
+            let video_kbps = (total_kbps - track_kbps * out_tracks as f64).max(100.0);
             let height = if video_kbps < 1000.0 {
                 480
             } else if video_kbps < 2500.0 {
@@ -382,13 +387,12 @@ pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64) {
 
             let video_graph = format!("[0:v:0]scale=-2:{height}[v]");
             let mut graph = video_graph.clone();
-            let audio_map = match info.audio_streams {
-                0 => None,
-                1 => Some("0:a:0".to_string()),
+            let audio_maps: Vec<String> = match info.audio_streams {
+                n if keep_tracks || n < 2 => (0..n).map(|i| format!("0:a:{i}")).collect(),
                 n => {
                     let ins: String = (0..n).map(|i| format!("[0:a:{i}]")).collect();
                     graph.push_str(&format!(";{ins}amix=inputs={n}:normalize=0[a]"));
-                    Some("[a]".to_string())
+                    vec!["[a]".to_string()]
                 }
             };
             let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -424,8 +428,11 @@ pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64) {
             p1.extend(["-an", "-f", "null", "-"].map(String::from));
             run_ffmpeg_progress(&shared, id, &p1, info.duration, 0.0, 0.5)?;
             let mut p2 = common("2");
-            if let Some(a) = audio_map {
-                p2.extend(["-map".into(), a, "-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+            if !audio_maps.is_empty() {
+                for a in &audio_maps {
+                    p2.extend(["-map".into(), a.clone()]);
+                }
+                p2.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{}k", track_kbps as u32)]);
             }
             p2.extend(["-movflags".into(), "+faststart".into(), out.to_string_lossy().into()]);
             let r = run_ffmpeg_progress(&shared, id, &p2, info.duration, 0.5, 0.5);
@@ -501,7 +508,8 @@ mod tests {
 
         spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, false, false);
         spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, true, false);
-        spawn_compress(shared.clone(), src.clone(), 1.0);
+        spawn_compress(shared.clone(), src.clone(), 1.0, false);
+        spawn_compress(shared.clone(), src.clone(), 1.5, true);
         let jobs = wait_jobs(&shared);
         let outputs: Vec<PathBuf> = jobs.iter().map(|j| j.result.clone().unwrap().unwrap()).collect();
 
@@ -514,6 +522,10 @@ mod tests {
         assert_eq!(small.audio_streams, 1, "audio tracks are mixed down");
         let size = std::fs::metadata(&outputs[2]).unwrap().len();
         assert!(size <= 1024 * 1024, "compressed to {size} bytes");
+
+        let kept = util::probe(&outputs[3]).unwrap();
+        assert_eq!(kept.audio_streams, 2, "tracks are kept when asked");
+        assert!(std::fs::metadata(&outputs[3]).unwrap().len() <= 1536 * 1024);
 
         // Replace in place.
         spawn_trim(shared.clone(), src.clone(), 0.0, 5.0, true, true);

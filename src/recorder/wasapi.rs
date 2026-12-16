@@ -1,11 +1,13 @@
 //! Windows audio for the ffmpeg backend.
 //!
 //! ffmpeg can't record "what you hear" on Windows, so we capture it ourselves with
-//! WASAPI loopback (plus the microphone), resample to 48 kHz stereo, and write a
-//! 4-channel stream (system L/R, mic L/R) to ffmpeg's stdin. The writer runs on the
-//! wall clock and fills gaps with silence, because loopback delivers nothing at all
-//! while no sound is playing.
+//! WASAPI loopback (plus the microphone and selected apps), resample to 48 kHz stereo,
+//! mix each audio track, and write all tracks side by side (2 channels each) to ffmpeg's
+//! stdin. The writer runs on the wall clock and fills gaps with silence, because
+//! loopback delivers nothing at all while no sound is playing.
 
+use super::tracks::Source;
+use super::wasapi_apps;
 use crate::util::Tail;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
@@ -146,14 +148,7 @@ fn open(
             frames.extend(
                 samples.chunks_exact(channels.max(1)).map(|c| if c.len() >= 2 { [c[0], c[1]] } else { [c[0], c[0]] }),
             );
-            let mut q = queue.lock().unwrap();
-            rs.push(&frames, &mut q.buf);
-            let max = (RATE * 2.0 * MAX_QUEUE) as usize;
-            if q.buf.len() > max {
-                // Device clock running ahead of ours: drop the oldest audio.
-                let excess = q.buf.len() - (RATE * 2.0 * LATENCY) as usize;
-                q.buf.drain(..excess & !1);
-            }
+            push_capped(&queue, |buf| rs.push(&frames, buf));
         },
         move |e| err_tail.lock().unwrap().push_back(format!("{what} capture error: {e}")),
         None,
@@ -166,33 +161,170 @@ fn open(
     Ok(stream)
 }
 
+type SharedQueue = Arc<Mutex<Queue>>;
+/// The queues that add up to one source; more are added as apps appear.
+type Feed = Arc<Mutex<Vec<SharedQueue>>>;
+
+/// Drop the oldest audio if the device clock runs ahead of ours.
+fn push_capped(queue: &SharedQueue, push: impl FnOnce(&mut VecDeque<f32>)) {
+    let mut q = queue.lock().unwrap();
+    push(&mut q.buf);
+    if q.buf.len() > (RATE * 2.0 * MAX_QUEUE) as usize {
+        let excess = q.buf.len() - (RATE * 2.0 * LATENCY) as usize;
+        q.buf.drain(..excess & !1);
+    }
+}
+
+#[derive(Clone)]
+struct Capture {
+    stop: Arc<AtomicBool>,
+    tail: Tail,
+}
+
+impl Capture {
+    fn log(&self, line: String) {
+        self.tail.lock().unwrap().push_back(line);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn pause(&self) {
+        for _ in 0..10 {
+            if !self.stopped() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Record one app whenever it is running.
+    fn app(self, name: String, queue: SharedQueue) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut failed = false;
+            while !self.stopped() {
+                if let Some(pid) = wasapi_apps::find_app(&name) {
+                    self.log(format!("capturing audio of {name}"));
+                    let r = wasapi_apps::capture(pid, true, &self.stop, |f| {
+                        push_capped(&queue, |b| b.extend(f.as_flattened()))
+                    });
+                    if let Err(e) = r {
+                        if !failed {
+                            self.log(format!("audio: could not capture {name}: {e}"));
+                        }
+                        failed = true;
+                    }
+                }
+                self.pause();
+            }
+        })
+    }
+
+    /// Everything but one app. While it isn't running, that is just all system audio.
+    fn all_but(self, name: String, device: String, queue: SharedQueue) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let host = cpal::default_host();
+            let mut unsupported = false;
+            while !self.stopped() {
+                if let Some(pid) = wasapi_apps::find_app(&name).filter(|_| !unsupported) {
+                    let r = wasapi_apps::capture(pid, false, &self.stop, |f| {
+                        push_capped(&queue, |b| b.extend(f.as_flattened()))
+                    });
+                    if let Err(e) = r {
+                        self.log(format!("audio: could not leave {name} out of system audio: {e}"));
+                        unsupported = true;
+                    }
+                } else {
+                    let stream = open(&host, &device, true, queue.clone(), self.tail.clone())
+                        .map_err(|e| self.log(format!("audio: {e:#}")));
+                    while !self.stopped() && (unsupported || wasapi_apps::find_app(&name).is_none()) {
+                        self.pause();
+                    }
+                    drop(stream);
+                }
+            }
+        })
+    }
+
+    /// Everything but several apps: Windows can only exclude one, so record each
+    /// other app and add them up.
+    fn others(self, selected: Vec<String>, feed: Feed) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut seen: Vec<String> = Vec::new();
+            let mut threads = Vec::new();
+            while !self.stopped() {
+                for name in wasapi_apps::other_apps(&selected) {
+                    if !seen.contains(&name) {
+                        let queue = SharedQueue::default();
+                        feed.lock().unwrap().push(queue.clone());
+                        threads.push(self.clone().app(name.clone(), queue));
+                        seen.push(name);
+                    }
+                }
+                self.pause();
+            }
+            for t in threads {
+                let _ = t.join();
+            }
+        })
+    }
+}
+
 pub struct AudioPipe {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AudioPipe {
-    /// `sys`/`mic`: None = off, Some("") = default device, Some(name) = that device.
-    pub fn start(mut stdin: ChildStdin, sys: Option<String>, mic: Option<String>, tail: Tail) -> AudioPipe {
+    /// Write `tracks` to ffmpeg. An empty device name means the default device.
+    pub fn start(
+        mut stdin: ChildStdin,
+        tracks: Vec<Vec<Source>>,
+        system_device: String,
+        mic_device: String,
+        tail: Tail,
+    ) -> AudioPipe {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::spawn(move || {
             let host = cpal::default_host();
-            let sys_q: Arc<Mutex<Queue>> = Default::default();
-            let mic_q: Arc<Mutex<Queue>> = Default::default();
+            let ctx = Capture { stop: stop2.clone(), tail: tail.clone() };
             // Streams must stay on this thread (they are not Send on every platform).
             let mut streams = Vec::new();
-            for (dev, loopback, q) in [(sys, true, &sys_q), (mic, false, &mic_q)] {
-                if let Some(name) = dev {
-                    match open(&host, &name, loopback, q.clone(), tail.clone()) {
-                        Ok(s) => streams.push(s),
-                        Err(e) => tail.lock().unwrap().push_back(format!("audio: {e:#}")),
-                    }
-                }
-            }
+            let mut threads = Vec::new();
+            let feeds: Vec<Vec<Feed>> = tracks
+                .into_iter()
+                .map(|track| {
+                    track
+                        .into_iter()
+                        .map(|source| {
+                            let queue = SharedQueue::default();
+                            let feed: Feed = Arc::new(Mutex::new(vec![queue.clone()]));
+                            match source {
+                                Source::System | Source::Mic => {
+                                    let loopback = source == Source::System;
+                                    let device = if loopback { &system_device } else { &mic_device };
+                                    match open(&host, device, loopback, queue, tail.clone()) {
+                                        Ok(s) => streams.push(s),
+                                        Err(e) => ctx.log(format!("audio: {e:#}")),
+                                    }
+                                }
+                                Source::App(name) => threads.push(ctx.clone().app(name, queue)),
+                                Source::SystemExcept(mut apps) => threads.push(if apps.len() == 1 {
+                                    ctx.clone().all_but(apps.remove(0), system_device.clone(), queue)
+                                } else {
+                                    ctx.clone().others(apps, feed.clone())
+                                }),
+                            }
+                            feed
+                        })
+                        .collect()
+                })
+                .collect();
             let start = Instant::now();
             let mut written: u64 = 0;
-            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let mut part = Vec::new();
+            let mut mixed: Vec<Vec<[f32; 2]>> = vec![Vec::new(); feeds.len()];
             let mut bytes: Vec<u8> = Vec::new();
             while !stop2.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -201,12 +333,23 @@ impl AudioPipe {
                 if n == 0 {
                     continue;
                 }
-                sys_q.lock().unwrap().take(n, &mut a);
-                mic_q.lock().unwrap().take(n, &mut b);
+                for (track, mix) in feeds.iter().zip(&mut mixed) {
+                    mix.clear();
+                    mix.resize(n, [0.0; 2]);
+                    for queue in track.iter().flat_map(|f| f.lock().unwrap().clone()) {
+                        queue.lock().unwrap().take(n, &mut part);
+                        for (m, p) in mix.iter_mut().zip(&part) {
+                            m[0] += p[0];
+                            m[1] += p[1];
+                        }
+                    }
+                }
                 bytes.clear();
-                for (s, m) in a.iter().zip(&b) {
-                    for v in [s[0], s[1], m[0], m[1]] {
-                        bytes.extend_from_slice(&v.to_le_bytes());
+                for i in 0..n {
+                    for mix in &mixed {
+                        for v in mix[i] {
+                            bytes.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
                 if stdin.write_all(&bytes).is_err() {
@@ -214,7 +357,11 @@ impl AudioPipe {
                 }
                 written += n as u64;
             }
+            stop2.store(true, Ordering::Relaxed);
             drop(streams);
+            for t in threads {
+                let _ = t.join();
+            }
         });
         AudioPipe { stop, thread: Some(thread) }
     }

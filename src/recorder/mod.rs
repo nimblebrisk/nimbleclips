@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 pub mod ffmpeg;
 #[cfg(target_os = "linux")]
 pub mod gsr;
+pub mod tracks;
 #[cfg(windows)]
 pub mod wasapi;
+#[cfg(windows)]
+mod wasapi_apps;
 
 pub trait Recorder: Send {
     /// One-line summary for the status bar.
@@ -97,6 +100,8 @@ pub struct SysInfo {
     pub captures: Vec<Choice>,
     pub outputs: Vec<Choice>,
     pub inputs: Vec<Choice>,
+    /// Apps playing sound, or None if apps can't have separate tracks here.
+    pub apps: Option<Vec<String>>,
 }
 
 /// Slow (probes encoders): run on a background thread.
@@ -113,11 +118,16 @@ pub fn gather(cfg: &Config) -> SysInfo {
             info.codecs = gsr::codecs();
             info.captures = gsr::captures();
             (info.outputs, info.inputs) = gsr::audio_devices();
+            info.apps = Some(gsr::audio_apps());
         }
         _ if info.ffmpeg_found => {
             info.codecs = ffmpeg::encoders().iter().map(|e| Choice::new(e.clone(), ffmpeg::encoder_label(e))).collect();
             info.captures = ffmpeg::captures();
             (info.outputs, info.inputs) = ffmpeg::audio_devices();
+            #[cfg(windows)]
+            {
+                info.apps = Some(wasapi_apps::audio_apps());
+            }
         }
         _ => {}
     }

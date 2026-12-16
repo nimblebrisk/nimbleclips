@@ -250,6 +250,8 @@ pub struct Config {
     /// Empty = default input device.
     pub mic_device: String,
     pub separate_audio_tracks: bool,
+    /// Apps that are recorded on tracks of their own.
+    pub app_audio_tracks: Vec<String>,
     pub audio_codec: AudioCodec,
     pub audio_bitrate_kbps: u32,
 
@@ -298,6 +300,7 @@ impl Default for Config {
             record_mic: false,
             mic_device: String::new(),
             separate_audio_tracks: false,
+            app_audio_tracks: Vec::new(),
             audio_codec: AudioCodec::Aac,
             audio_bitrate_kbps: 160,
             hotkeys: vec![

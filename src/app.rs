@@ -60,6 +60,7 @@ struct Editor {
     end: f64,
     precise: bool,
     target_mb: f64,
+    keep_tracks: bool,
     rename: String,
     confirm_delete: bool,
     confirm_replace: bool,
@@ -91,6 +92,8 @@ pub struct NimbleClipsApp {
     cfg: Config,
     sysinfo: Arc<Mutex<Option<SysInfo>>>,
     capture_bind: Option<usize>,
+    /// Text box for adding an app that isn't playing anything right now.
+    new_app: String,
     #[cfg(target_os = "linux")]
     access_busy: Arc<AtomicBool>,
     /// (was it a grant, outcome) of the last keyboard-access change.
@@ -147,6 +150,7 @@ impl NimbleClipsApp {
             cfg,
             sysinfo: Default::default(),
             capture_bind: None,
+            new_app: String::new(),
             #[cfg(target_os = "linux")]
             access_busy: Default::default(),
             #[cfg(target_os = "linux")]
@@ -283,6 +287,7 @@ impl NimbleClipsApp {
             end: dur,
             precise: false,
             target_mb: 10.0,
+            keep_tracks: false,
             rename: e.name(),
             confirm_delete: false,
             confirm_replace: false,
@@ -709,6 +714,10 @@ impl NimbleClipsApp {
 
                 ui.separator();
                 ui.label(RichText::new("Compress for sharing").strong());
+                if info.audio_streams > 1 {
+                    ui.checkbox(&mut ed.keep_tracks, "Keep separate audio tracks")
+                        .on_hover_text("For video editors. Many players and chat apps only play the first track.");
+                }
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("target").selected_text(format!("{} MB", ed.target_mb)).show_ui(
                         ui,
@@ -718,12 +727,9 @@ impl NimbleClipsApp {
                             }
                         },
                     );
-                    if ui
-                        .button("Compress")
-                        .on_hover_text("Re-encodes to H.264 under the size limit and mixes all audio into one track.")
-                        .clicked()
-                    {
-                        library::spawn_compress(shared.clone(), ed.path.clone(), ed.target_mb);
+                    if ui.button("Compress").on_hover_text("Re-encodes to H.264 under the size limit.").clicked() {
+                        let keep = ed.keep_tracks && info.audio_streams > 1;
+                        library::spawn_compress(shared.clone(), ed.path.clone(), ed.target_mb, keep);
                     }
                 });
             }
@@ -1063,6 +1069,7 @@ impl NimbleClipsApp {
 
     fn settings_audio(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
         section(ui, "Audio");
+        let mut refresh = false;
         let c = &mut self.cfg;
         egui::Grid::new("audio").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
             ui.checkbox(&mut c.record_system_audio, "System audio");
@@ -1079,6 +1086,53 @@ impl NimbleClipsApp {
             ui.checkbox(&mut c.separate_audio_tracks, "Separate tracks for system audio and mic")
                 .on_hover_text("Lets you adjust or mute your voice later in a video editor.");
             ui.end_row();
+            ui.label("App tracks");
+            ui.vertical(|ui| {
+                let Some(playing) = sys.and_then(|s| s.apps.as_ref()) else {
+                    ui.label(RichText::new("Needs gpu-screen-recorder on Linux, or Windows.").weak());
+                    return;
+                };
+                let mut names = c.app_audio_tracks.clone();
+                for app in playing {
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(app)) {
+                        names.push(app.clone());
+                    }
+                }
+                for name in names {
+                    let mut on = c.app_audio_tracks.iter().any(|a| a.eq_ignore_ascii_case(&name));
+                    if ui.checkbox(&mut on, &name).changed() {
+                        if on {
+                            c.app_audio_tracks.push(name.clone());
+                        } else {
+                            c.app_audio_tracks.retain(|a| !a.eq_ignore_ascii_case(&name));
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.new_app).hint_text("App name").desired_width(160.0));
+                    let name = self.new_app.trim().to_string();
+                    if ui.add_enabled(!name.is_empty(), egui::Button::new("Add")).clicked() {
+                        c.app_audio_tracks.push(name);
+                        self.new_app.clear();
+                    }
+                    refresh |= ui.button("Refresh list").clicked();
+                });
+                ui.label(
+                    RichText::new(
+                        "Each ticked app is recorded on its own track, after system audio and mic, \
+                         and is left out of system audio. Apps appear here while they play sound.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                #[cfg(windows)]
+                ui.label(
+                    RichText::new("Needs Windows 10 version 2004 or newer. With two or more apps, Windows system sounds are not recorded.")
+                        .weak()
+                        .small(),
+                );
+            });
+            ui.end_row();
             ui.label("Audio codec");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut c.audio_codec, AudioCodec::Aac, "AAC");
@@ -1087,6 +1141,9 @@ impl NimbleClipsApp {
             });
             ui.end_row();
         });
+        if refresh {
+            self.refresh_sysinfo();
+        }
     }
 
     fn settings_hotkeys(&mut self, ui: &mut egui::Ui) {

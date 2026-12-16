@@ -4,7 +4,7 @@
 //! keeps the replay buffer in RAM, and saves any number of seconds on request through
 //! its IPC socket. Older versions without IPC are driven with signals instead.
 
-use super::{Choice, Recorder};
+use super::{Choice, Recorder, tracks};
 use crate::config::{AudioCodec, Config, RateControl};
 use crate::util::{self, Tail};
 use anyhow::{Context, Result, bail};
@@ -117,6 +117,13 @@ pub fn captures() -> Vec<Choice> {
 }
 
 /// (system audio sources, microphones). Empty id = system default.
+/// Apps that are playing sound right now, by the name gpu-screen-recorder knows them.
+pub fn audio_apps() -> Vec<String> {
+    let out = command_for(installed()).arg("--list-application-audio").output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
+}
+
 pub fn audio_devices() -> (Vec<Choice>, Vec<Choice>) {
     let mut outs = vec![Choice::new("", "Default output")];
     let mut ins = vec![Choice::new("", "Default input")];
@@ -197,23 +204,9 @@ impl Gsr {
         if let Some((w, h)) = cfg.resolution.limit() {
             arg("-s", format!("{w}x{h}"));
         }
-        let sys = if cfg.system_audio_device.is_empty() {
-            "default_output".to_string()
-        } else {
-            format!("device:{}", cfg.system_audio_device)
-        };
-        let mic =
-            if cfg.mic_device.is_empty() { "default_input".to_string() } else { format!("device:{}", cfg.mic_device) };
-        let sources: Vec<String> = [(cfg.record_system_audio, sys), (cfg.record_mic, mic)]
-            .into_iter()
-            .filter_map(|(on, s)| on.then_some(s))
-            .collect();
-        if cfg.separate_audio_tracks {
-            for s in &sources {
-                arg("-a", s.clone());
-            }
-        } else if !sources.is_empty() {
-            arg("-a", sources.join("|"));
+        let sources = tracks::gsr_args(cfg);
+        for track in &sources {
+            arg("-a", track.clone());
         }
         if !sources.is_empty() {
             arg(

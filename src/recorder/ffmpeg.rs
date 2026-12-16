@@ -7,7 +7,7 @@
 //! are captured with WASAPI by us and piped to ffmpeg's stdin.
 //! Linux X11: x11grab plus PulseAudio/PipeWire sources.
 
-use super::{Choice, Recorder};
+use super::{Choice, Recorder, tracks};
 #[cfg(windows)]
 use crate::config::WindowsCapture;
 use crate::config::{AudioCodec, Config, Container, RateControl};
@@ -360,33 +360,24 @@ impl FfmpegRec {
         }
 
         // ---- audio inputs
-        let (sys, mic) = (cfg.record_system_audio, cfg.record_mic);
         let mut filters: Vec<String> = Vec::new();
         let mut audio_maps: Vec<String> = Vec::new();
         #[cfg(windows)]
         {
-            if sys || mic {
-                // 4 channels from our WASAPI capture: system L/R, mic L/R.
-                push(&mut args, &["-f", "f32le", "-ar", "48000", "-ac", "4", "-i", "pipe:0"]);
-                let pan = |c: &str, l: &str| format!("[1:a]pan=stereo|c0={c}|c1={l}");
-                if sys && mic && cfg.separate_audio_tracks {
-                    filters.push(pan("c0", "c1") + "[a1]");
-                    filters.push(pan("c2", "c3") + "[a2]");
-                    audio_maps.extend(["[a1]".into(), "[a2]".into()]);
-                } else {
-                    filters.push(
-                        match (sys, mic) {
-                            (true, true) => pan("c0+c2", "c1+c3"),
-                            (true, false) => pan("c0", "c1"),
-                            _ => pan("c2", "c3"),
-                        } + "[a]",
-                    );
-                    audio_maps.push("[a]".into());
+            // Our WASAPI capture sends 2 channels per track, side by side.
+            let count = tracks::plan(cfg).len();
+            if count > 0 {
+                let channels = (count * 2).to_string();
+                push(&mut args, &["-f", "f32le", "-ar", "48000", "-ac", &channels, "-i", "pipe:0"]);
+                for i in 0..count {
+                    filters.push(format!("[1:a]pan=stereo|c0=c{}|c1=c{}[a{i}]", i * 2, i * 2 + 1));
+                    audio_maps.push(format!("[a{i}]"));
                 }
             }
         }
         #[cfg(not(windows))]
         {
+            let (sys, mic) = (cfg.record_system_audio, cfg.record_mic);
             let mut idx = 1;
             let mut inputs = Vec::new();
             let sys_dev =
@@ -483,11 +474,16 @@ impl FfmpegRec {
         let audio = child.stdin.take().map(|stdin| {
             super::wasapi::AudioPipe::start(
                 stdin,
-                sys.then(|| cfg.system_audio_device.clone()),
-                mic.then(|| cfg.mic_device.clone()),
+                tracks::plan(cfg),
+                cfg.system_audio_device.clone(),
+                cfg.mic_device.clone(),
                 tail.clone(),
             )
         });
+        #[cfg(not(windows))]
+        if !tracks::selected_apps(cfg).is_empty() {
+            tail.lock().unwrap().push_back("separate app tracks need gpu-screen-recorder; ignoring them".into());
+        }
 
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
