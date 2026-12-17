@@ -73,6 +73,11 @@ pub fn card() -> Frame {
     Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(RADIUS).inner_margin(Margin::symmetric(16, 12))
 }
 
+/// The bar background tinted towards `color`, for banners.
+pub fn banner(color: Color32) -> Frame {
+    Frame::new().fill(BAR.lerp_to_gamma(color, 0.22)).inner_margin(Margin::symmetric(16, 10))
+}
+
 pub fn bar() -> Frame {
     Frame::new().fill(BAR).inner_margin(Margin::symmetric(16, 10))
 }

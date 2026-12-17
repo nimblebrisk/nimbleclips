@@ -112,6 +112,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           draft: true
+          # Only versions with a suffix (v0.7.0-beta.1) are flagged as pre-releases.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             nimbleclips-linux-x86_64.tar.gz
             nimbleclips-windows-x86_64.zip

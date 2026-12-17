@@ -129,6 +129,7 @@ pub struct NimbleClipsApp {
     #[cfg(target_os = "linux")]
     access_result: Arc<Mutex<Option<(bool, Result<(), String>)>>>,
     toasts: Vec<(String, bool, Instant)>,
+    update_requested: bool,
     first_frame: bool,
     start_minimized: bool,
 }
@@ -187,6 +188,7 @@ impl NimbleClipsApp {
             #[cfg(target_os = "linux")]
             access_result: Default::default(),
             toasts: Vec::new(),
+            update_requested: false,
             first_frame: true,
         };
         app.refresh_sysinfo();
@@ -213,6 +215,47 @@ impl NimbleClipsApp {
 
     fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    // ------------------------------------------------------------ banners
+
+    /// Low disk space, and a new version.
+    fn notice_banners(&mut self, ui: &mut egui::Ui) {
+        let low = self.shared.low_disk.lock().unwrap().clone();
+        if let Some((path, bytes)) = low {
+            let color = if bytes < 1_000_000_000 { RED } else { YELLOW };
+            egui::Panel::top("low_disk").frame(theme::banner(color)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        color,
+                        format!("Only {} left on the drive for {}.", util::human_size(bytes), path.display()),
+                    );
+                    if ui.button("Storage settings").clicked() {
+                        self.tab = Tab::Settings;
+                        self.page = Page::Storage;
+                    }
+                });
+            });
+        }
+        let state = self.shared.update.lock().unwrap().clone();
+        if let crate::update::State::Available(update) = state {
+            let mut seen = crate::update::load_seen();
+            if seen.dismissed != update.version {
+                egui::Panel::top("update").frame(theme::banner(ACCENT)).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let kind = if update.prerelease { "pre-release " } else { "" };
+                        ui.colored_label(STRONG, format!("NimbleClips {kind}{} is available.", update.version));
+                        if ui.add(theme::primary("See what's new")).clicked() {
+                            util::open_url(&update.url);
+                        }
+                        if ui.button("Not now").clicked() {
+                            seen.dismissed = update.version.clone();
+                            crate::update::save_seen(&seen);
+                        }
+                    });
+                });
+            }
+        }
     }
 
     // ------------------------------------------------------------ closing
@@ -713,6 +756,7 @@ impl NimbleClipsApp {
         let Some(ed) = self.editor.as_mut() else { return };
         let mut close = false;
         let mut rescan = false;
+        let mut copied: Option<anyhow::Result<()>> = None;
         let mut preview_req: Option<f64> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
@@ -760,6 +804,9 @@ impl NimbleClipsApp {
                 }
                 if ui.button("Show in folder").clicked() {
                     util::reveal(&ed.path);
+                }
+                if ui.button("Copy").on_hover_text("Copy the file, then paste it into a chat to attach it").clicked() {
+                    copied = Some(util::copy_file_to_clipboard(&ed.path));
                 }
                 let fav_label = if meta.favorite { "Unfavorite" } else { "Favorite" };
                 if ui.button(fav_label).clicked() {
@@ -886,6 +933,11 @@ impl NimbleClipsApp {
         }
         if rescan {
             self.rescan();
+        }
+        match copied {
+            Some(Ok(())) => self.toast("Copied. Paste it into a chat to attach it.", false),
+            Some(Err(e)) => self.toast(format!("Could not copy: {e:#}. Use Show in folder instead."), true),
+            None => {}
         }
         if let Some(t) = preview_req {
             self.request_preview(&path, t);
@@ -1042,6 +1094,53 @@ impl NimbleClipsApp {
                     self.shared.request_quit();
                 }
             });
+        });
+        theme::section(ui, "Updates", |ui| {
+            let state = self.shared.update.lock().unwrap().clone();
+            let mut check = false;
+            theme::switch_row(
+                ui,
+                "Check for updates",
+                "Looks at GitHub when NimbleClips starts and once a day. It only tells you; nothing is installed.",
+                &mut c.check_updates,
+            );
+            theme::divider(ui);
+            theme::switch_row(
+                ui,
+                "Include pre-releases",
+                "Early test versions, such as 0.7.0-beta.1",
+                &mut c.update_prereleases,
+            );
+            theme::divider(ui);
+            theme::row(ui, "This version", env!("CARGO_PKG_VERSION"), |ui| {
+                check =
+                    ui.add_enabled(state != crate::update::State::Checking, egui::Button::new("Check now")).clicked();
+                match &state {
+                    crate::update::State::Checking => {
+                        ui.add(egui::Spinner::new());
+                    }
+                    crate::update::State::UpToDate => {
+                        ui.colored_label(GREEN, "Up to date");
+                    }
+                    crate::update::State::Available(u) => {
+                        ui.colored_label(ACCENT, format!("{} is available", u.version));
+                        if ui.button("See what's new").clicked() {
+                            util::open_url(&u.url);
+                        }
+                    }
+                    crate::update::State::Failed(e) => {
+                        ui.colored_label(RED, e.lines().next().unwrap_or("Could not check"));
+                    }
+                    crate::update::State::Unknown => {}
+                }
+            });
+            if check {
+                // Checking by hand also counts as asking for the banner again.
+                let mut seen = crate::update::load_seen();
+                seen.dismissed.clear();
+                crate::update::save_seen(&seen);
+                self.update_requested = true;
+            }
         });
         theme::section(ui, "Sounds", |ui| {
             theme::switch_row(
@@ -1516,6 +1615,23 @@ impl NimbleClipsApp {
             theme::switch_row(ui, "Sort by game", "A folder for each game or app", &mut c.organize_by_game);
         });
         theme::section(ui, "Space", |ui| {
+            let free = util::free_space(&c.output_dir);
+            if let Some(bytes) = free {
+                ui.label(RichText::new(format!("{} free on this drive", util::human_size(bytes))).color(MUTED));
+                theme::divider(ui);
+            }
+            let mut warn = c.low_disk_gb > 0.0;
+            let before = warn;
+            theme::switch_row(ui, "Warn when space runs low", "Shows a warning before the drive fills up", &mut warn);
+            if warn != before {
+                c.low_disk_gb = if warn { 5.0 } else { 0.0 };
+            }
+            if warn {
+                theme::row(ui, "Warn below", "", |ui| {
+                    ui.add(egui::DragValue::new(&mut c.low_disk_gb).range(0.5..=2000.0).speed(0.5).suffix(" GB"));
+                });
+            }
+            theme::divider(ui);
             let mut on = c.max_storage_gb > 0.0;
             let before = on;
             theme::switch_row(
@@ -1618,6 +1734,9 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         c.tray_hint_shown = false;
         c.save_sound = false;
         c.sound_volume = 0;
+        c.check_updates = false;
+        c.update_prereleases = false;
+        c.low_disk_gb = 0.0;
         // Hotkeys matter only through the buffer length.
         c.hotkeys.clear();
         c
@@ -1731,7 +1850,7 @@ impl eframe::App for NimbleClipsApp {
             } else {
                 ("Global hotkeys aren't set up yet.", YELLOW, Page::Hotkeys)
             };
-            let frame = theme::bar().fill(color.gamma_multiply(0.14));
+            let frame = theme::banner(color);
             egui::Panel::top("setup").frame(frame).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.colored_label(color, text);
@@ -1742,6 +1861,11 @@ impl eframe::App for NimbleClipsApp {
                 });
             });
         }
+        if std::mem::take(&mut self.update_requested) {
+            // The settings page must be using the live switch, not unsaved edits.
+            crate::update::check_in_background(&self.shared);
+        }
+        self.notice_banners(ui);
         let side = theme::bar().inner_margin(egui::Margin::symmetric(12, 12));
         match self.tab {
             Tab::Library => {

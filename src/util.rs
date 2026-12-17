@@ -308,6 +308,19 @@ pub fn open_path(p: &Path) {
     }
 }
 
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    let r = Command::new("explorer").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(target_os = "macos")]
+    let r = Command::new("open").arg(url).spawn();
+    if let Err(e) = r {
+        eprintln!("could not open {url}: {e}");
+    }
+}
+
 /// Show a file in the file manager (selected, where the platform supports that).
 pub fn reveal(p: &Path) {
     #[cfg(target_os = "windows")]
@@ -370,6 +383,49 @@ pub fn notify(summary: &str, body: &str) {
         n.app_id(crate::appid::ID);
         let _ = n.show();
     });
+}
+
+/// Bytes free for this user on the drive holding `path` (or its nearest existing parent).
+pub fn free_space(path: &Path) -> Option<u64> {
+    let mut dir = Some(path);
+    while let Some(d) = dir {
+        if d.exists() {
+            return free_space_of(d);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+#[cfg(unix)]
+fn free_space_of(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+#[cfg(windows)]
+fn free_space_of(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0)
+        .then_some(free)
+}
+
+/// Put a file on the clipboard, so pasting it into a chat attaches it.
+pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    // Kept for the life of the program: on Linux the clipboard owner has to stay around
+    // to hand the file over when somebody pastes.
+    static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+    let mut guard = CLIPBOARD.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new().context("this desktop has no clipboard NimbleClips can use")?);
+    }
+    guard.as_mut().unwrap().set().file_list(&[path]).context("this desktop doesn't allow copying files")
 }
 
 pub fn is_wayland() -> bool {

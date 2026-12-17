@@ -71,6 +71,9 @@ pub struct Shared {
     pub quit: AtomicBool,
     /// The window was closed but the app stays in the tray.
     pub to_tray: AtomicBool,
+    pub update: Mutex<crate::update::State>,
+    /// Where the drive is nearly full, and how much room is left.
+    pub low_disk: Mutex<Option<(PathBuf, u64)>>,
 }
 
 impl Shared {
@@ -88,6 +91,8 @@ impl Shared {
             open_requested: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             to_tray: AtomicBool::new(false),
+            update: Default::default(),
+            low_disk: Default::default(),
         }
     }
 
@@ -155,6 +160,13 @@ struct Engine {
     wanted: bool,
     failures: Vec<Instant>,
     retry_at: Option<Instant>,
+    last_disk_check: Option<Instant>,
+    disk_warned: bool,
+}
+
+/// The emptiest of these places, if it is below `limit` bytes.
+fn low_space(places: &[(PathBuf, u64)], limit: u64) -> Option<(PathBuf, u64)> {
+    places.iter().filter(|(_, free)| *free < limit).min_by_key(|(_, free)| *free).cloned()
 }
 
 /// Identical actions closer together than this count as one press.
@@ -162,7 +174,15 @@ const REPEAT_WINDOW: Duration = Duration::from_millis(700);
 
 pub fn spawn(shared: Arc<Shared>, rx: Receiver<Cmd>) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut e = Engine { shared, rec: None, wanted: false, failures: Vec::new(), retry_at: None };
+        let mut e = Engine {
+            shared,
+            rec: None,
+            wanted: false,
+            failures: Vec::new(),
+            retry_at: None,
+            last_disk_check: None,
+            disk_warned: false,
+        };
         if e.shared.config().start_buffer_on_launch {
             e.start();
         }
@@ -261,7 +281,39 @@ impl Engine {
         self.shared.log("Replay buffer stopped.");
     }
 
+    /// Warn before the drive fills up, while there is still time to do something about it.
+    fn check_disk(&mut self) {
+        if self.last_disk_check.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        self.last_disk_check = Some(Instant::now());
+        let cfg = self.shared.config();
+        let limit = (cfg.low_disk_gb.max(0.0) as f64 * 1e9) as u64;
+        let mut places = vec![cfg.output_dir.clone()];
+        if self.rec.is_some() && !cfg.buffer_in_ram {
+            places.push(util::buffer_dir(false));
+        }
+        let free: Vec<(PathBuf, u64)> =
+            places.into_iter().filter_map(|p| util::free_space(&p).map(|f| (p, f))).collect();
+        let low = if limit == 0 { None } else { low_space(&free, limit) };
+        match &low {
+            Some((path, bytes)) if !self.disk_warned => {
+                self.disk_warned = true;
+                let text = format!("Only {} left on the drive for {}.", util::human_size(*bytes), path.display());
+                self.shared.log(text.clone());
+                if cfg.notifications {
+                    util::notify("Low disk space", &text);
+                }
+            }
+            None => self.disk_warned = false,
+            _ => {}
+        }
+        *self.shared.low_disk.lock().unwrap() = low;
+        self.shared.repaint();
+    }
+
     fn tick(&mut self) {
+        self.check_disk();
         if let Some(rec) = &mut self.rec {
             *self.shared.backend_log.lock().unwrap() = rec.log_tail();
             let health = rec.health();
@@ -385,6 +437,30 @@ impl Engine {
                 Err(e) => self.shared.error(format!("Starting the recording failed: {e:#}")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_fullest_drive() {
+        let places = [
+            (PathBuf::from("/a"), 9_000_000_000),
+            (PathBuf::from("/b"), 2_000_000_000),
+            (PathBuf::from("/c"), 1_000_000_000),
+        ];
+        assert_eq!(low_space(&places, 5_000_000_000).unwrap().0, PathBuf::from("/c"));
+        assert!(low_space(&places, 500_000_000).is_none());
+        assert!(low_space(&[], 5).is_none());
+    }
+
+    #[test]
+    fn reads_free_space() {
+        assert!(util::free_space(&std::env::temp_dir()).is_some_and(|b| b > 0));
+        // A folder that doesn't exist yet is measured through its parent.
+        assert!(util::free_space(&std::env::temp_dir().join("nimbleclips-nope/deeper")).is_some());
     }
 }
 

@@ -22,6 +22,12 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   has the switch.
 - **Sound on save:** a short chime when a clip, screenshot or recording is saved, so you know
   the hotkey worked without leaving a fullscreen game.
+- **Update notice:** a banner tells you when a new version is out (Settings → General → Updates).
+  It only links to the download. Pre-releases are optional, and the check can be switched off.
+- **Copy to clipboard:** the Copy button in the clip editor puts the file on the clipboard, so
+  you can paste it straight into Discord or another chat.
+- **Low-disk warning:** a banner and a notification appear when free space on the clips drive
+  drops below a size you choose (Settings → Storage).
 - **Interface size:** scale the whole window for high-resolution screens (Settings → General,
   or Ctrl +/−).
 - **Record just the game (Windows):** capture only a fullscreen game (detected by itself) or a

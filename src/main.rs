@@ -21,6 +21,7 @@ mod recorder;
 mod sound;
 mod theme;
 mod tray;
+mod update;
 mod util;
 
 use std::cell::RefCell;
@@ -100,6 +101,7 @@ fn main() {
     let hotkeys = Rc::new(RefCell::new(hotkey::Hotkeys::start(tx.clone(), &config.hotkeys)));
     shared.log(hotkeys.borrow().status());
     let tray = tray::Tray::start(&shared, &tx).map(Rc::new);
+    update::start(shared.clone());
     #[cfg(target_os = "linux")]
     portal_icon();
 

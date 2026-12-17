@@ -280,6 +280,12 @@ pub struct Config {
     pub save_sound: bool,
     /// Percent.
     pub sound_volume: u8,
+    /// Look for new versions on GitHub, at start and then daily.
+    pub check_updates: bool,
+    /// Also offer versions marked as pre-releases (such as 0.7.0-beta.1).
+    pub update_prereleases: bool,
+    /// Warn when the drive holding clips has less than this many GB free; 0 = never.
+    pub low_disk_gb: f32,
 }
 
 impl Default for Config {
@@ -331,6 +337,9 @@ impl Default for Config {
             tray_hint_shown: false,
             save_sound: true,
             sound_volume: 60,
+            check_updates: true,
+            update_prereleases: false,
+            low_disk_gb: 5.0,
         }
     }
 }
