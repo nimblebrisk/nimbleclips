@@ -15,6 +15,13 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   encoding. Only encoders that actually work on your machine are listed.
 - **Quality controls:** frame rate, resolution limit (native/1440p/1080p/720p/480p),
   constant quality or constant bitrate, MP4 or MKV.
+- **Runs in the tray:** closing the window keeps the replay buffer and hotkeys running; click
+  the tray icon to open it again, or use its menu to save a clip, take a screenshot or quit.
+  On Linux this needs a desktop with a system tray (KDE, most panels such as waybar, GNOME
+  with the AppIndicator extension). Without one, closing the window quits. Settings → General
+  has the switch.
+- **Sound on save:** a short chime when a clip, screenshot or recording is saved, so you know
+  the hotkey worked without leaving a fullscreen game.
 - **Interface size:** scale the whole window for high-resolution screens (Settings → General,
   or Ctrl +/−).
 - **Record just the game (Windows):** capture only a fullscreen game (detected by itself) or a

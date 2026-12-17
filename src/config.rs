@@ -272,6 +272,14 @@ pub struct Config {
     pub start_buffer_on_launch: bool,
     pub launch_on_startup: bool,
     pub start_minimized: bool,
+    /// Closing the window keeps recording in the notification area.
+    pub close_to_tray: bool,
+    /// The one-time "still running" message has been shown.
+    pub tray_hint_shown: bool,
+    /// Play a sound when a clip, screenshot or recording is saved.
+    pub save_sound: bool,
+    /// Percent.
+    pub sound_volume: u8,
 }
 
 impl Default for Config {
@@ -319,6 +327,10 @@ impl Default for Config {
             start_buffer_on_launch: true,
             launch_on_startup: false,
             start_minimized: false,
+            close_to_tray: true,
+            tray_hint_shown: false,
+            save_sound: true,
+            sound_volume: 60,
         }
     }
 }

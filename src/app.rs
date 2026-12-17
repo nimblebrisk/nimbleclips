@@ -11,15 +11,17 @@ use crate::hotkey::{Hotkey, Hotkeys, Mode};
 use crate::library::{self, Entry, MediaKind};
 use crate::recorder::{self, Choice, SysInfo};
 use crate::theme::{self, ACCENT, GREEN, MUTED, RED, STRONG, YELLOW};
+use crate::tray::Tray;
 use crate::util::{self, MediaInfo};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, Vec2};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const CARD_W: f32 = 240.0;
@@ -97,8 +99,10 @@ struct Editor {
 pub struct NimbleClipsApp {
     shared: Arc<Shared>,
     tx: Sender<Cmd>,
-    engine: Option<JoinHandle<()>>,
-    hotkeys: Hotkeys,
+    /// Owned by main, so hotkeys and the tray outlive the window.
+    hotkeys: Rc<RefCell<Hotkeys>>,
+    tray: Option<Rc<Tray>>,
+    last_tray_refresh: Instant,
 
     tab: Tab,
     page: Page,
@@ -134,15 +138,14 @@ impl NimbleClipsApp {
         cc: &eframe::CreationContext<'_>,
         shared: Arc<Shared>,
         tx: Sender<Cmd>,
-        engine: JoinHandle<()>,
+        hotkeys: Rc<RefCell<Hotkeys>>,
+        tray: Option<Rc<Tray>>,
         minimized: bool,
     ) -> Self {
-        let _ = shared.ctx.set(cc.egui_ctx.clone());
+        *shared.ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
         theme::apply(&cc.egui_ctx);
         let cfg = shared.config();
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX));
-        let hotkeys = Hotkeys::start(tx.clone(), &cfg.hotkeys);
-        shared.log(hotkeys.status());
 
         // Thumbnail workers.
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel::<PathBuf>();
@@ -159,8 +162,9 @@ impl NimbleClipsApp {
             start_minimized: minimized || cfg.start_minimized,
             shared,
             tx,
-            engine: Some(engine),
             hotkeys,
+            tray,
+            last_tray_refresh: Instant::now(),
             tab: Tab::Library,
             page: Page::General,
             filter: Filter::All,
@@ -192,7 +196,7 @@ impl NimbleClipsApp {
     fn refresh_sysinfo(&self) {
         let slot = self.sysinfo.clone();
         let cfg = self.shared.config();
-        let ctx = self.shared.ctx.get().cloned();
+        let ctx = self.shared.ctx();
         *slot.lock().unwrap() = None;
         std::thread::spawn(move || {
             let info = recorder::gather(&cfg);
@@ -211,6 +215,38 @@ impl NimbleClipsApp {
         let _ = self.tx.send(cmd);
     }
 
+    // ------------------------------------------------------------ closing
+
+    /// Closing the window keeps NimbleClips in the tray, when there is one.
+    fn window_closing(&mut self, ctx: &egui::Context) {
+        if self.shared.quit.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let live = self.shared.config();
+        if self.tray.is_none() || !live.close_to_tray {
+            self.shared.request_quit();
+            return;
+        }
+        self.shared.to_tray.store(true, Ordering::Relaxed);
+        if !live.tray_hint_shown {
+            util::notify(
+                "NimbleClips is still running",
+                "It keeps recording from the tray. Click the tray icon to open it again, or use Quit there to stop.",
+            );
+            let saved = {
+                let mut c = self.shared.config.lock().unwrap();
+                c.tray_hint_shown = true;
+                c.clone()
+            };
+            self.cfg.tray_hint_shown = true;
+            let _ = saved.save();
+        }
+    }
+
     // ------------------------------------------------------------ events
 
     fn process_events(&mut self, ctx: &egui::Context) {
@@ -223,6 +259,7 @@ impl NimbleClipsApp {
                 }
                 Event::Error(msg) => self.toast(msg, true),
                 Event::Show => {
+                    self.shared.open_requested.store(false, Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -252,7 +289,7 @@ impl NimbleClipsApp {
             let result = self.access_result.lock().unwrap().take();
             match result {
                 Some((true, Ok(()))) => {
-                    if self.hotkeys.retry_input() {
+                    if self.hotkeys.borrow_mut().retry_input() {
                         self.toast("Global hotkeys are working now", false);
                     } else {
                         self.toast("Access was added. Log out and back in to finish.", false);
@@ -284,7 +321,7 @@ impl NimbleClipsApp {
             return;
         }
         let (path, slot, busy, ctx) =
-            (path.to_path_buf(), self.preview_done.clone(), self.preview_busy.clone(), self.shared.ctx.get().cloned());
+            (path.to_path_buf(), self.preview_done.clone(), self.preview_busy.clone(), self.shared.ctx());
         std::thread::spawn(move || {
             let out = util::cache_dir().join("preview.jpg");
             if util::frame_at(&path, t, 640, &out).is_ok()
@@ -910,8 +947,8 @@ impl NimbleClipsApp {
             self.toast(format!("Could not save settings: {e:#}"), true);
         }
         *self.shared.config.lock().unwrap() = new.clone();
-        self.hotkeys.update(&new.hotkeys);
-        self.shared.log(self.hotkeys.status());
+        self.hotkeys.borrow_mut().update(&new.hotkeys);
+        self.shared.log(self.hotkeys.borrow().status());
         if old.launch_on_startup != new.launch_on_startup
             && let Err(e) = util::set_autostart(new.launch_on_startup)
         {
@@ -974,6 +1011,7 @@ impl NimbleClipsApp {
                 },
             );
         });
+        let has_tray = self.tray.is_some();
         let c = &mut self.cfg;
         theme::section(ui, "Behaviour", |ui| {
             theme::switch_row(ui, "Notifications", "Tell me when a clip is saved", &mut c.notifications);
@@ -988,6 +1026,39 @@ impl NimbleClipsApp {
             theme::switch_row(ui, "Launch at login", "Open NimbleClips when you sign in", &mut c.launch_on_startup);
             theme::divider(ui);
             theme::switch_row(ui, "Start minimized", "Keep the window out of the way", &mut c.start_minimized);
+        });
+        theme::section(ui, "Window", |ui| {
+            let hint = if has_tray {
+                "Closing the window keeps the replay buffer running. Click the tray icon to open it again."
+            } else {
+                "No system tray was found on this desktop, so closing the window quits."
+            };
+            ui.add_enabled_ui(has_tray, |ui| {
+                theme::switch_row(ui, "Keep running in the tray", hint, &mut c.close_to_tray)
+            });
+            theme::divider(ui);
+            theme::row(ui, "Quit NimbleClips", "Stops the replay buffer and closes everything", |ui| {
+                if ui.button("Quit").clicked() {
+                    self.shared.request_quit();
+                }
+            });
+        });
+        theme::section(ui, "Sounds", |ui| {
+            theme::switch_row(
+                ui,
+                "Play a sound when something is saved",
+                "A chime you can hear over a fullscreen game",
+                &mut c.save_sound,
+            );
+            if c.save_sound {
+                theme::divider(ui);
+                theme::row(ui, "Volume", "", |ui| {
+                    ui.add(egui::Slider::new(&mut c.sound_volume, 0..=100).suffix("%"));
+                    if ui.button("Test").clicked() {
+                        crate::sound::play(crate::sound::Sound::Clip, c.sound_volume);
+                    }
+                });
+            }
         });
         ui.add_space(6.0);
         ui.label(RichText::new(format!("Settings file: {}", Config::path().display())).small().color(MUTED));
@@ -1256,9 +1327,9 @@ impl NimbleClipsApp {
     }
 
     fn settings_hotkeys(&mut self, ui: &mut egui::Ui) {
-        let unavailable = self.hotkeys.mode() == Mode::Unavailable;
+        let unavailable = self.hotkeys.borrow().mode() == Mode::Unavailable;
         let color = if unavailable { YELLOW } else { MUTED };
-        ui.label(RichText::new(self.hotkeys.status()).color(color));
+        ui.label(RichText::new(self.hotkeys.borrow().status()).color(color));
         let default_secs = self.cfg.clip_seconds;
         let mut remove = None;
         let mut start_capture = None;
@@ -1322,7 +1393,7 @@ impl NimbleClipsApp {
         if let Some(i) = start_capture {
             self.capture_bind = Some(i);
             let live = self.shared.config();
-            self.hotkeys.suspend(true, &live.hotkeys);
+            self.hotkeys.borrow_mut().suspend(true, &live.hotkeys);
         }
         #[cfg(target_os = "linux")]
         self.hotkey_fallbacks(ui);
@@ -1333,7 +1404,7 @@ impl NimbleClipsApp {
     fn hotkey_fallbacks(&mut self, ui: &mut egui::Ui) {
         use crate::keybinds::{self, Desktop};
         let wayland = util::is_wayland();
-        let needed = self.hotkeys.mode() == Mode::Unavailable;
+        let needed = self.hotkeys.borrow().mode() == Mode::Unavailable;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::CollapsingHeader::new("Other ways to set up hotkeys").default_open(needed).show(ui, |ui| {
@@ -1371,8 +1442,7 @@ impl NimbleClipsApp {
     #[cfg(target_os = "linux")]
     fn change_access(&mut self, grant: bool) {
         self.access_busy.store(true, Ordering::SeqCst);
-        let (busy, result, ctx) =
-            (self.access_busy.clone(), self.access_result.clone(), self.shared.ctx.get().cloned());
+        let (busy, result, ctx) = (self.access_busy.clone(), self.access_result.clone(), self.shared.ctx());
         std::thread::spawn(move || {
             let r = if grant { crate::access::grant() } else { crate::access::revoke() };
             *result.lock().unwrap() = Some((grant, r.map_err(|e| format!("{e:#}"))));
@@ -1424,7 +1494,7 @@ impl NimbleClipsApp {
             }
             self.capture_bind = None;
             let live = self.shared.config();
-            self.hotkeys.suspend(false, &live.hotkeys);
+            self.hotkeys.borrow_mut().suspend(false, &live.hotkeys);
         }
     }
 
@@ -1483,7 +1553,7 @@ impl NimbleClipsApp {
                 let (mut mark, mut color, mut detail) = (mark, color, c.detail.clone());
                 // Only the running app knows whether its hotkeys actually got set up.
                 if c.name == "Global hotkeys" {
-                    (mark, color, detail) = match self.hotkeys.mode() {
+                    (mark, color, detail) = match self.hotkeys.borrow().mode() {
                         Mode::Portal => ("OK", GREEN, "provided by your desktop".into()),
                         Mode::InputDevices => ("OK", GREEN, "reading keyboards directly".into()),
                         Mode::Global => ("OK", GREEN, "registered with the system".into()),
@@ -1544,6 +1614,10 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         c.max_storage_gb = 0.0;
         c.clip_seconds = 0;
         c.ui_scale = 1.0;
+        c.close_to_tray = false;
+        c.tray_hint_shown = false;
+        c.save_sound = false;
+        c.sound_volume = 0;
         // Hotkeys matter only through the buffer length.
         c.hotkeys.clear();
         c
@@ -1615,6 +1689,7 @@ fn thumb_worker(rx: Arc<Mutex<Receiver<PathBuf>>>, done: ImageSlot, ctx: egui::C
 impl eframe::App for NimbleClipsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.window_closing(&ctx);
         if self.first_frame {
             self.first_frame = false;
             if self.start_minimized {
@@ -1629,7 +1704,7 @@ impl eframe::App for NimbleClipsApp {
         }
         // Keep the recording timer and job progress moving.
         let status = self.shared.status.lock().unwrap().clone();
-        if self.hotkeys.mode() == Mode::Starting
+        if self.hotkeys.borrow().mode() == Mode::Starting
             || status.recording_since.is_some()
             || status.starting
             || !self.toasts.is_empty()
@@ -1638,11 +1713,18 @@ impl eframe::App for NimbleClipsApp {
         }
 
         self.sync_zoom(&ctx);
+        if let Some(tray) = &self.tray
+            && self.last_tray_refresh.elapsed() > Duration::from_secs(1)
+        {
+            tray.refresh(&self.shared);
+            self.last_tray_refresh = Instant::now();
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         egui::Panel::top("top").frame(theme::bar()).show(ui, |ui| self.top_bar(ui));
         let setup_needed =
             self.sysinfo.lock().unwrap().as_ref().is_some_and(|s| s.checks.iter().any(|c| c.level == Level::Missing));
-        let no_hotkeys = self.hotkeys.mode() == Mode::Unavailable;
+        let no_hotkeys = self.hotkeys.borrow().mode() == Mode::Unavailable;
         if (setup_needed || no_hotkeys) && self.tab != Tab::Settings {
             let (text, color, page) = if setup_needed {
                 ("Something needed for recording isn't installed.", RED, Page::Check)
@@ -1715,9 +1797,7 @@ impl eframe::App for NimbleClipsApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.tx.send(Cmd::Quit);
-        if let Some(h) = self.engine.take() {
-            let _ = h.join();
-        }
+        // The recorder carries on without a window; main stops it if this is a real quit.
+        *self.shared.ctx.lock().unwrap() = None;
     }
 }

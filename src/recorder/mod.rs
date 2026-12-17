@@ -26,6 +26,10 @@ pub trait Recorder: Send {
     /// Err if the capture process has died.
     fn health(&mut self) -> Result<()>;
     fn log_tail(&self) -> String;
+    /// Things worth telling the user, such as a game opening or closing.
+    fn notices(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// The game being recorded, if only its window is.
     fn game(&self) -> Option<String> {
         None

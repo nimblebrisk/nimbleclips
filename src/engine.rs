@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -63,7 +63,14 @@ pub struct Shared {
     pub library: Mutex<library::Db>,
     pub library_dirty: AtomicBool,
     pub jobs: Mutex<Vec<Job>>,
-    pub ctx: OnceLock<egui::Context>,
+    /// The open window, if any. Everything here keeps running without one.
+    pub ctx: Mutex<Option<egui::Context>>,
+    /// Someone (tray, `nimbleclips show`) wants the window.
+    pub open_requested: AtomicBool,
+    /// The user quit for good (tray menu or settings).
+    pub quit: AtomicBool,
+    /// The window was closed but the app stays in the tray.
+    pub to_tray: AtomicBool,
 }
 
 impl Shared {
@@ -77,14 +84,32 @@ impl Shared {
             library: Mutex::new(library::Db::load()),
             library_dirty: AtomicBool::new(true),
             jobs: Default::default(),
-            ctx: OnceLock::new(),
+            ctx: Default::default(),
+            open_requested: AtomicBool::new(false),
+            quit: AtomicBool::new(false),
+            to_tray: AtomicBool::new(false),
         }
     }
 
     pub fn repaint(&self) {
-        if let Some(c) = self.ctx.get() {
+        if let Some(c) = self.ctx.lock().unwrap().as_ref() {
             c.request_repaint();
         }
+    }
+
+    pub fn ctx(&self) -> Option<egui::Context> {
+        self.ctx.lock().unwrap().clone()
+    }
+
+    /// Ask for the window: opens it if it was closed, otherwise brings it forward.
+    pub fn request_open(&self) {
+        self.open_requested.store(true, Ordering::Relaxed);
+        self.event(Event::Show);
+    }
+
+    pub fn request_quit(&self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.repaint();
     }
 
     pub fn log(&self, msg: impl Into<String>) {
@@ -178,7 +203,7 @@ impl Engine {
                 self.wanted = false;
                 self.stop();
             }
-            Cmd::Show => self.shared.event(Event::Show),
+            Cmd::Show => self.shared.request_open(),
             Cmd::Ping | Cmd::Quit => {}
         }
     }
@@ -240,6 +265,7 @@ impl Engine {
         if let Some(rec) = &mut self.rec {
             *self.shared.backend_log.lock().unwrap() = rec.log_tail();
             let health = rec.health();
+            let said = rec.notices();
             // Game capture changes what it says as games open and close.
             let desc = rec.describe();
             let changed = {
@@ -250,6 +276,15 @@ impl Engine {
             };
             if changed {
                 self.shared.log(desc);
+            }
+            if !said.is_empty() {
+                let notify = self.shared.config().notifications;
+                for text in said {
+                    self.shared.log(text.clone());
+                    if notify {
+                        util::notify("NimbleClips", &text);
+                    }
+                }
             }
             if let Err(e) = health {
                 let msg = format!("{e:#}");
@@ -341,6 +376,7 @@ impl Engine {
             match rec.start_recording(&staging) {
                 Ok(()) => {
                     self.shared.log("Recording started.");
+                    crate::sound::play_if(&cfg, crate::sound::Sound::RecordStart);
                     self.shared.set_status(|s| s.recording_since = Some(Instant::now()));
                     if cfg.notifications {
                         util::notify("Recording started", "Press the record hotkey again to stop.");

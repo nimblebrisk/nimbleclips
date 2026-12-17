@@ -37,7 +37,7 @@ jobs:
           echo "Needs $newest"
           [ "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35 ]
           mkdir dist
-          cp target/release/nimbleclips README.md LICENSE packaging/linux/install.sh packaging/linux/*.desktop dist/
+          cp target/release/nimbleclips README.md LICENSE packaging/linux/install.sh packaging/linux/*.desktop assets/icon.png dist/
           tar czf nimbleclips-linux-x86_64.tar.gz -C dist .
       - name: Package (Windows)
         if: runner.os == 'Windows'

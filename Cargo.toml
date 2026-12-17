@@ -1,6 +1,6 @@
 [package]
 name = "nimbleclips"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Lightweight replay-buffer clipper for games and the desktop"
@@ -22,12 +22,14 @@ toml = "1.2.3"
 evdev = "0.13.2"
 futures-lite = "2"
 zbus = "6"
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
 cpal = "0.18.2"
+tray-icon = "0.28.0"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -39,7 +41,10 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
 ] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Media_Audio"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [profile.release]
 opt-level = 3

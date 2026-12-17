@@ -65,11 +65,19 @@ pub struct GameRec {
     /// The window being captured right now.
     target: Option<Target>,
     recording: bool,
+    said: Vec<String>,
 }
 
 impl GameRec {
     pub fn new(cfg: &Config, staging: &Path) -> GameRec {
-        GameRec { cfg: cfg.clone(), staging: staging.into(), rec: None, target: None, recording: false }
+        GameRec {
+            cfg: cfg.clone(),
+            staging: staging.into(),
+            rec: None,
+            target: None,
+            recording: false,
+            said: Vec::new(),
+        }
     }
 
     fn rec(&mut self) -> Result<&mut FfmpegRec> {
@@ -133,7 +141,9 @@ impl Recorder for GameRec {
             if let Some(r) = &mut self.rec {
                 r.halt();
             }
-            self.target = None;
+            if let Some(t) = self.target.take() {
+                self.said.push(format!("{} closed. Its last moments can still be saved.", t.name));
+            }
         }
         // Starting a new capture would throw away the unfinished recording.
         if self.recording {
@@ -146,9 +156,14 @@ impl Recorder for GameRec {
             }
             self.rec = Some(FfmpegRec::start(&self.cfg, &self.staging, Some(&t))?);
             eprintln!("capturing {} after {:?}", t.name, started.elapsed());
+            self.said.push(format!("Recording {}", t.name));
             self.target = Some(t);
         }
         Ok(())
+    }
+
+    fn notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.said)
     }
 
     fn log_tail(&self) -> String {

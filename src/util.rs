@@ -364,6 +364,8 @@ pub fn notify(summary: &str, body: &str) {
     std::thread::spawn(move || {
         let mut n = notify_rust::Notification::new();
         n.appname("NimbleClips").summary(&summary).body(&body).timeout(notify_rust::Timeout::Milliseconds(4000));
+        #[cfg(not(windows))]
+        n.icon("io.github.nimblebrisk.nimbleclips");
         #[cfg(windows)]
         n.app_id(crate::appid::ID);
         let _ = n.show();

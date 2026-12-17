@@ -17,6 +17,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..
 OutputBaseFilename=nimbleclips-windows-x86_64-setup
 UninstallDisplayIcon={app}\nimbleclips.exe
+SetupIconFile=..\..\assets\nimbleclips.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

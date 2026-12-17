@@ -179,6 +179,14 @@ pub fn finalize(shared: &Arc<Shared>, raw: &Path, kind: MediaKind, game: String)
         m.game = Some(game.clone());
     });
     shared.log(format!("{} saved: {}", kind.noun(), dest.display()));
+    crate::sound::play_if(
+        &cfg,
+        match kind {
+            MediaKind::Clip => crate::sound::Sound::Clip,
+            MediaKind::Screenshot => crate::sound::Sound::Screenshot,
+            MediaKind::Recording => crate::sound::Sound::RecordStop,
+        },
+    );
     if cfg.notifications {
         util::notify(&format!("{} saved", kind.noun()), &dest.file_name().unwrap_or_default().to_string_lossy());
     }
