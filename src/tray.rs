@@ -202,7 +202,7 @@ impl Tray {
             quit.id().clone(),
         ];
         let (s, t) = (shared.clone(), Mutex::new(tx.clone()));
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let tx = t.lock().unwrap();
             if e.id == ids[0] {
                 s.request_open();
@@ -218,7 +218,7 @@ impl Tray {
             } else if e.id == ids[5] {
                 s.request_quit();
             }
-        }));
+        })));
         let s = shared.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
