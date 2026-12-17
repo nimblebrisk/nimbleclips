@@ -126,9 +126,15 @@ pub fn pick(releases: &str, current: &str, include_prereleases: bool) -> Result<
     Ok(best.map(|(_, u)| u))
 }
 
+#[allow(deprecated)] // the "no post-quantum" note: irrelevant for reading a public release list
 fn fetch() -> Result<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .build(),
+        )
         // Only the program name and version: nothing about the person or their setup.
         .user_agent(format!("NimbleClips/{}", env!("CARGO_PKG_VERSION")))
         .build()
