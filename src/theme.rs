@@ -343,11 +343,25 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
 
 /// Hue/saturation/value colour wheel. Picking a colour updates `color` in place.
 pub fn color_wheel(ui: &mut Ui, color: &mut Color32) -> Response {
-    let desired = Vec2::new(210.0, 250.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
     let (mut hue, _s, mut value, _a) = hsva_of(*color);
 
+    // Readouts and brightness slider at the top.
+    ui.add_space(4.0);
+    ui.label(RichText::new(format!("Hue {:.0}°  Brightness {:.0}%", hue, value * 100.0)).small().color(MUTED));
+    ui.add_space(2.0);
+    ui.label(RichText::new(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])).monospace().color(STRONG));
+    ui.add_space(6.0);
+
+    // Brightness slider.
+    ui.add(egui::Slider::new(&mut value, 0.35..=1.0).text("Brightness"));
+    *color = hsv_to_rgb(hue, 1.0, value);
+
+    ui.add_space(8.0);
+
+    // Wheel below the controls.
+    let desired = Vec2::new(210.0, 185.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
     let wheel = rect.shrink(10.0);
     let center = wheel.center();
     let outer = wheel.width() * 0.44;
@@ -358,8 +372,7 @@ pub fn color_wheel(ui: &mut Ui, color: &mut Color32) -> Response {
     for i in 0..sectors {
         let a1 = i as f32 / sectors as f32 * TAU;
         let a2 = ((i + 1) as f32 / sectors as f32) * TAU;
-        let sector_hue = a1 / TAU * 360.0;
-        let fill = hsv_to_rgb(sector_hue, 1.0, 1.0);
+        let fill = hsv_to_rgb(a1 / TAU * 360.0, 1.0, 1.0);
         let points = vec![
             center,
             Pos2::new(center.x + a1.cos() * outer, center.y + a1.sin() * outer),
@@ -374,16 +387,6 @@ pub fn color_wheel(ui: &mut Ui, color: &mut Color32) -> Response {
     }
     // Inner circle turns the disc into a ring; painted with the current colour.
     painter.circle_filled(center, inner, *color);
-
-    ui.add_space(6.0);
-    ui.label(RichText::new(format!("Hue {:.0}°  Brightness {:.0}%", hue, value * 100.0)).small().color(MUTED));
-    ui.add_space(2.0);
-    ui.label(RichText::new(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])).monospace().color(STRONG));
-    ui.add_space(4.0);
-
-    // Brightness slider.
-    ui.add(egui::Slider::new(&mut value, 0.35..=1.0).text("Brightness"));
-    *color = hsv_to_rgb(hue, 1.0, value);
 
     // Interaction: drag on the wheel to pick hue.
     if let Some(pos) = response.interact_pointer_pos() {
