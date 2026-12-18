@@ -25,7 +25,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends curl ca-certificates git build-essential pkg-config ffmpeg file
+          apt-get install -y --no-install-recommends curl ca-certificates git build-essential pkg-config ffmpeg file libgtk-3-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release -- --nocapture

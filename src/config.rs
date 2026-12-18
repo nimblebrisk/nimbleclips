@@ -287,6 +287,9 @@ pub struct Config {
     pub save_sound: bool,
     /// Percent.
     pub sound_volume: u8,
+    /// Path to a custom clip-notification sound (a short WAV built from an imported
+    /// mp3), or None for the built-in chime.
+    pub notification_sound: Option<String>,
     /// Look for new versions on GitHub, at start and then daily.
     pub check_updates: bool,
     /// Also offer versions marked as pre-releases (such as 0.7.0-beta.1).
@@ -348,6 +351,7 @@ impl Default for Config {
             tray_hint_shown: false,
             save_sound: true,
             sound_volume: 60,
+            notification_sound: None,
             check_updates: true,
             update_prereleases: false,
             low_disk_gb: 5.0,

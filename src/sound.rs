@@ -2,6 +2,9 @@
 //! Notifications are easy to miss over a fullscreen game; a sound isn't.
 
 use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sound {
@@ -62,11 +65,77 @@ pub fn wav(sound: Sound, volume: u8) -> Vec<u8> {
     out
 }
 
-/// Play if the user wants sounds.
+/// Play if the user wants sounds. The clip notification uses the imported sound
+/// (if there is one) instead of the built-in chime.
 pub fn play_if(cfg: &crate::config::Config, sound: Sound) {
-    if cfg.save_sound {
-        play(sound, cfg.sound_volume);
+    if !cfg.save_sound {
+        return;
     }
+    if sound == Sound::Clip
+        && let Some(path) = &cfg.notification_sound
+        && Path::new(path).is_file()
+    {
+        play_file(Path::new(path), cfg.sound_volume);
+        return;
+    }
+    play(sound, cfg.sound_volume);
+}
+
+/// Play a sound file (e.g. the imported notification) at the given volume, decoding
+/// it to a mono WAV first so any format works.
+pub fn play_file(path: &Path, volume: u8) {
+    if volume == 0 {
+        return;
+    }
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let gain = volume.min(100) as f32 / 100.0;
+        let Ok(out) = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-af", &format!("volume={gain:.3}"), "-ac", "1", "-ar", "44100", "-f", "wav", "pipe:1"])
+            .output()
+        else {
+            return;
+        };
+        if out.status.success() && !out.stdout.is_empty() {
+            play_wav(&out.stdout);
+        }
+    });
+}
+
+/// Trim `src` to at most `keep_secs` and write a short mono WAV (with a fade-out so
+/// the cut isn't a click) into the data dir. Returns the path to the result.
+pub fn import_sound(src: &Path, keep_secs: f32) -> Result<PathBuf> {
+    let dir = dirs::data_dir().context("could not find the data directory")?.join("nimbleclips");
+    import_sound_in(src, keep_secs, &dir)
+}
+
+fn import_sound_in(src: &Path, keep_secs: f32, dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).context("could not create the sound folder")?;
+    let dest = dir.join("notification.wav");
+    let keep = keep_secs.clamp(0.25, 5.0);
+    let fade = (keep - 0.15).max(0.0);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src)
+        .args([
+            "-t",
+            &format!("{keep:.3}"),
+            "-af",
+            &format!("afade=t=out:st={fade:.3}:d=0.15"),
+            "-ac",
+            "1",
+            "-ar",
+            "44100",
+        ])
+        .arg(&dest)
+        .status()
+        .context("could not run ffmpeg")?;
+    if !status.success() {
+        bail!("ffmpeg could not trim the sound");
+    }
+    Ok(dest)
 }
 
 /// Play without waiting. Failing to play is never worth an error.
@@ -116,6 +185,7 @@ fn play_wav(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util;
 
     #[test]
     fn wav_is_well_formed() {
@@ -130,5 +200,24 @@ mod tests {
         let peak =
             |v| wav(Sound::Clip, v)[44..].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]]).abs()).max().unwrap();
         assert!(peak(100) > peak(30) && peak(0) == 0);
+    }
+
+    #[test]
+    fn import_sound_trims_and_fades() {
+        if !util::has_tool("ffmpeg", "-version") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nimbleclips-sound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tone.mp3");
+        util::ffmpeg(&["-f", "lavfi", "-i", "sine=f=440:d=7", "-y", &src.to_string_lossy()]).unwrap();
+        let out = import_sound_in(&src, 3.0, &dir).unwrap();
+        let info = util::probe(&out).unwrap();
+        assert!((info.duration - 3.0).abs() < 0.3, "trimmed to {}", info.duration);
+        assert_eq!(info.audio_streams, 1);
+        // Long requests are clamped to 5 s.
+        let out2 = import_sound_in(&src, 10.0, &dir).unwrap();
+        assert!((util::probe(&out2).unwrap().duration - 5.0).abs() < 0.3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

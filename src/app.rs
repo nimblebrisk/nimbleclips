@@ -116,6 +116,14 @@ struct Editor {
     track_names: Vec<String>,
 }
 
+/// An audio file the user picked, waiting to be trimmed into the notification sound.
+#[derive(Clone)]
+struct SoundTrim {
+    src: PathBuf,
+    duration: f64,
+    max: f32,
+}
+
 pub struct NimbleClipsApp {
     shared: Arc<Shared>,
     tx: Sender<Cmd>,
@@ -160,6 +168,8 @@ pub struct NimbleClipsApp {
     expanded: bool,
     first_frame: bool,
     start_minimized: bool,
+    /// Pending notification-sound trim, shown as a small modal.
+    sound_trim: Option<SoundTrim>,
 }
 
 impl NimbleClipsApp {
@@ -224,6 +234,7 @@ impl NimbleClipsApp {
             bulk_game: String::new(),
             expanded: false,
             first_frame: true,
+            sound_trim: None,
         };
         app.refresh_sysinfo();
         app
@@ -1384,6 +1395,7 @@ impl NimbleClipsApp {
                 ui.add_space(30.0);
             });
         });
+        self.sound_trim_modal(ui);
     }
 
     fn apply(&mut self, old: &Config) {
@@ -1540,16 +1552,40 @@ impl NimbleClipsApp {
                 ui,
                 "Play a sound when something is saved",
                 "A chime you can hear over a fullscreen game",
-                &mut c.save_sound,
+                &mut self.cfg.save_sound,
             );
-            if c.save_sound {
+            if self.cfg.save_sound {
                 theme::divider(ui);
                 theme::row(ui, "Volume", "", |ui| {
-                    ui.add(egui::Slider::new(&mut c.sound_volume, 0..=100).suffix("%"));
+                    ui.add(egui::Slider::new(&mut self.cfg.sound_volume, 0..=100).suffix("%"));
                     if ui.button("Test").clicked() {
-                        crate::sound::play(crate::sound::Sound::Clip, c.sound_volume);
+                        crate::sound::play_if(&self.cfg, crate::sound::Sound::Clip);
                     }
                 });
+                theme::divider(ui);
+                theme::row(
+                    ui,
+                    "Notification sound",
+                    "Plays when a clip is saved. Pick a file and keep it short.",
+                    |ui| {
+                        let name = match &self.cfg.notification_sound {
+                            Some(p) => Path::new(p)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.clone()),
+                            None => "Built-in chime".to_string(),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(name);
+                            if ui.button("Choose…").clicked() {
+                                self.pick_notification_sound();
+                            }
+                            if self.cfg.notification_sound.is_some() && ui.button("Use built-in").clicked() {
+                                self.cfg.notification_sound = None;
+                            }
+                        });
+                    },
+                );
             }
         });
         ui.add_space(6.0);
@@ -1557,6 +1593,73 @@ impl NimbleClipsApp {
         if ui.button("Reset all settings to defaults").clicked() {
             let scale = self.cfg.ui_scale;
             self.cfg = Config { ui_scale: scale, ..Config::default() };
+        }
+    }
+
+    fn pick_notification_sound(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a notification sound")
+            .add_filter("Audio", &["mp3", "wav", "ogg", "m4a", "flac"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(info) = crate::util::probe(&path) else {
+            self.toast("Could not read that file.", true);
+            return;
+        };
+        if info.duration <= 0.0 {
+            self.toast("Could not read that file.", true);
+            return;
+        }
+        self.sound_trim = Some(SoundTrim { src: path, duration: info.duration, max: info.duration.min(5.0) as f32 });
+    }
+
+    /// Ask how much of the picked file to keep, then trim and save it as the
+    /// notification sound. Shown over any settings page.
+    fn sound_trim_modal(&mut self, ui: &mut egui::Ui) {
+        let Some(trim) = &self.sound_trim else {
+            return;
+        };
+        let mut keep = trim.duration.min(trim.max as f64) as f32;
+        let mut done = false;
+        let mut cancel = false;
+        egui::Window::new("Trim the notification sound")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Keep how much of \"{}\"? The rest is cut and the end fades out so it doesn't click.",
+                        trim.src.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                    ))
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.add(egui::Slider::new(&mut keep, 0.25..=trim.max).suffix(" s"));
+                ui.label(format!("That makes a {:.1}-second clip.", keep));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    done = ui.button("Trim & use").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if done {
+            match crate::sound::import_sound(&trim.src, keep as f32) {
+                Ok(path) => {
+                    self.cfg.notification_sound = Some(path.to_string_lossy().into_owned());
+                    if let Err(e) = self.cfg.save() {
+                        self.toast(format!("Could not save settings: {e:#}"), true);
+                    }
+                    *self.shared.config.lock().unwrap() = self.cfg.clone();
+                    self.toast("Notification sound set", false);
+                }
+                Err(e) => self.toast(format!("Could not import the sound: {e:#}"), true),
+            }
+            self.sound_trim = None;
+        } else if cancel {
+            self.sound_trim = None;
         }
     }
 
@@ -2249,6 +2352,7 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         c.tray_hint_shown = false;
         c.save_sound = false;
         c.sound_volume = 0;
+        c.notification_sound = None;
         c.check_updates = false;
         c.update_prereleases = false;
         c.low_disk_gb = 0.0;
