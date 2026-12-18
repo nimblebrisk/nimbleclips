@@ -128,7 +128,7 @@ pub fn snippet(desktop: Desktop, binds: &[Bind], program: &str) -> String {
 
 /// Prefer the short name when `nimbleclips` on PATH is this very program.
 pub fn program() -> String {
-    let Ok(exe) = std::env::current_exe() else { return "nimbleclips".into() };
+    let Ok(exe) = crate::util::own_exe() else { return "nimbleclips".into() };
     let on_path = std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths)
             .map(|d| d.join("nimbleclips"))

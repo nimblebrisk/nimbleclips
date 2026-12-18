@@ -89,7 +89,18 @@ and captures system audio and the microphone itself via WASAPI.
 
 ## Installing on Linux
 
-Download `nimbleclips-linux-x86_64.tar.gz` from the releases page, extract it, and either run
+**Any distro:** download `nimbleclips-x86_64.AppImage` from the releases page, make it
+executable (`chmod +x nimbleclips-x86_64.AppImage`) and run it. Keep it somewhere permanent:
+start-at-login and keybinds point at the file. You still need ffmpeg and gpu-screen-recorder
+from your distro.
+
+**Arch, CachyOS, EndeavourOS:** `packaging/aur` builds a proper package from the latest release:
+
+```sh
+git clone https://github.com/nimblebrisk/nimbleclips && cd nimbleclips/packaging/aur && makepkg -si
+```
+
+**By hand:** download `nimbleclips-linux-x86_64.tar.gz`, extract it, and either run
 `./nimbleclips` directly or install it system-wide:
 
 ```sh

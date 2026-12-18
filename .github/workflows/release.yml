@@ -25,7 +25,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends curl ca-certificates git build-essential pkg-config ffmpeg
+          apt-get install -y --no-install-recommends curl ca-certificates git build-essential pkg-config ffmpeg file
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --release -- --nocapture
@@ -39,6 +39,8 @@ jobs:
           mkdir dist
           cp target/release/nimbleclips README.md LICENSE packaging/linux/install.sh packaging/linux/*.desktop assets/icon.png dist/
           tar czf nimbleclips-linux-x86_64.tar.gz -C dist .
+          sh packaging/linux/appimage.sh target/release/nimbleclips nimbleclips-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./nimbleclips-x86_64.AppImage --help
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -98,6 +100,7 @@ jobs:
           name: nimbleclips-${{ runner.os }}
           path: |
             nimbleclips-linux-x86_64.tar.gz
+            nimbleclips-x86_64.AppImage
             nimbleclips-windows-x86_64.zip
             nimbleclips-windows-x86_64-setup.exe
 
@@ -116,5 +119,6 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             nimbleclips-linux-x86_64.tar.gz
+            nimbleclips-x86_64.AppImage
             nimbleclips-windows-x86_64.zip
             nimbleclips-windows-x86_64-setup.exe

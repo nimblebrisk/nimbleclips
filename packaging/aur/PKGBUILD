@@ -1,0 +1,24 @@
+# Maintainer: nimblebrisk <367744697+nimblebrisk@users.noreply.github.com>
+pkgname=nimbleclips-bin
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Lightweight game and desktop clipping with instant replay"
+arch=('x86_64')
+url="https://github.com/nimblebrisk/nimbleclips"
+license=('GPL-3.0-only')
+depends=('glibc' 'gcc-libs' 'ffmpeg' 'gpu-screen-recorder' 'libglvnd' 'libxkbcommon')
+optdepends=('wayland: run natively on Wayland'
+            'libpulse: sound in the built-in player'
+            'xdg-utils: open clips in other apps')
+provides=('nimbleclips')
+conflicts=('nimbleclips')
+options=('!debug' '!strip')
+source=("nimbleclips-$pkgver.tar.gz::$url/releases/download/v$pkgver/nimbleclips-linux-x86_64.tar.gz")
+sha256sums=('572a01ed2ff58b36f9f92de50e4daa414ab5070cdb5026f61b6a61d0eac597d7')
+
+package() {
+    local id=io.github.nimblebrisk.nimbleclips
+    install -Dm755 nimbleclips "$pkgdir/usr/bin/nimbleclips"
+    install -Dm644 "$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+    install -Dm644 icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/$id.png"
+}

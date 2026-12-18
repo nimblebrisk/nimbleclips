@@ -341,9 +341,23 @@ pub fn reveal(p: &Path) {
     }
 }
 
+/// The file that starts this program again. Inside an AppImage that is the image
+/// itself: the running binary sits on a temporary mount that disappears on exit.
+pub fn own_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(appimage_of(&exe, std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")).unwrap_or(exe))
+}
+
+/// The variables are inherited by anything an AppImage starts, so they only count
+/// when the running binary really is inside that image.
+fn appimage_of(exe: &Path, image: Option<std::ffi::OsString>, mount: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let (image, mount) = (image?, mount.filter(|m| !m.is_empty())?);
+    exe.starts_with(mount).then(|| image.into())
+}
+
 /// Register or remove the app from login startup.
 pub fn set_autostart(enabled: bool) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = own_exe()?;
     #[cfg(target_os = "windows")]
     {
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -441,4 +455,20 @@ pub fn is_wayland() -> bool {
 pub fn kill_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(all(test, unix))]
+mod appimage_tests {
+    use super::*;
+
+    #[test]
+    fn appimage_is_named_only_from_inside_it() {
+        let image = || Some("/home/x/NimbleClips.AppImage".into());
+        let mount = || Some("/tmp/.mount_abc".into());
+        let inside = Path::new("/tmp/.mount_abc/usr/bin/nimbleclips");
+        assert_eq!(appimage_of(inside, image(), mount()), Some("/home/x/NimbleClips.AppImage".into()));
+        // Installed normally, but started from a terminal that is itself an AppImage.
+        assert_eq!(appimage_of(Path::new("/usr/bin/nimbleclips"), image(), mount()), None);
+        assert_eq!(appimage_of(inside, None, None), None);
+    }
 }

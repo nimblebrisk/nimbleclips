@@ -136,7 +136,7 @@ pub fn ensure_desktop_entry() -> Result<Option<PathBuf>> {
     if !file.exists() && system_entry_exists() {
         return Ok(None);
     }
-    let exe = std::env::current_exe()?;
+    let exe = crate::util::own_exe()?;
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName=NimbleClips\nComment=Game and desktop clipping\nExec={}\nIcon=io.github.nimblebrisk.nimbleclips\nTerminal=false\nCategories=AudioVideo;Video;Recorder;\nStartupWMClass={APP_ID}\n",
         exec_quote(&exe.to_string_lossy())
