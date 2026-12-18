@@ -28,6 +28,9 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   you can paste it straight into Discord or another chat.
 - **Low-disk warning:** a banner and a notification appear when free space on the clips drive
   drops below a size you choose (Settings → Storage).
+- **Adaptive menus:** Library, Settings and Log stay at the top. Library filters and settings
+  sections move out of the sidebar in narrow windows, and the accent highlight follows the
+  pointer across menu buttons. Change its colour in Settings → General → Appearance.
 - **Interface size:** scale the whole window for high-resolution screens (Settings → General,
   or Ctrl +/−).
 - **Record just the game (Windows):** capture only a fullscreen game (detected by itself) or a

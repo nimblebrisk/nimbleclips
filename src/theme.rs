@@ -1,4 +1,4 @@
-//! Colours, spacing and neon-styled widgets.
+//! Colours, spacing and shared widgets.
 //! The accent colour is personalised per user and stored in the egui context so
 //! every widget can read it; `set_theme` installs it from the saved config.
 
@@ -7,7 +7,7 @@ use eframe::egui::{
     Vec2,
 };
 use egui::epaint::PathShape;
-use std::f32::consts::TAU;
+use std::{borrow::Cow, f32::consts::TAU, sync::OnceLock};
 
 /// Default neon accent: electric blue.
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(0x5b, 0x7c, 0xfa);
@@ -24,12 +24,6 @@ fn theme_id() -> egui::Id {
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub accent: Color32,
-}
-
-impl Theme {
-    pub fn default() -> Self {
-        Self { accent: DEFAULT_ACCENT }
-    }
 }
 
 /// Remember the user's accent colour in the egui context.
@@ -87,16 +81,16 @@ fn hsva_of(color: Color32) -> (f32, f32, f32, f32) {
 }
 
 /// Base palette: very dark so neon colours pop.
-pub const BG: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x12);
-pub const BAR: Color32 = Color32::from_rgb(0x12, 0x14, 0x1e);
-pub const CARD: Color32 = Color32::from_rgb(0x18, 0x1a, 0x26);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(0x22, 0x26, 0x36);
-pub const CONTROL: Color32 = Color32::from_rgb(0x20, 0x24, 0x34);
-pub const CONTROL_HOVER: Color32 = Color32::from_rgb(0x2e, 0x34, 0x48);
-pub const LINE: Color32 = Color32::from_rgb(0x2c, 0x32, 0x46);
+pub const BG: Color32 = Color32::from_rgb(0x0a, 0x0e, 0x17);
+pub const BAR: Color32 = Color32::from_rgb(0x0e, 0x15, 0x22);
+pub const CARD: Color32 = Color32::from_rgb(0x13, 0x1b, 0x2a);
+pub const CARD_HOVER: Color32 = Color32::from_rgb(0x1c, 0x2a, 0x3f);
+pub const CONTROL: Color32 = Color32::from_rgb(0x18, 0x23, 0x36);
+pub const CONTROL_HOVER: Color32 = Color32::from_rgb(0x25, 0x35, 0x4e);
+pub const LINE: Color32 = Color32::from_rgb(0x2c, 0x3b, 0x52);
 pub const TEXT: Color32 = Color32::from_rgb(0xe2, 0xe6, 0xf0);
 pub const STRONG: Color32 = Color32::from_rgb(0xf4, 0xf6, 0xfb);
-pub const MUTED: Color32 = Color32::from_rgb(0x8c, 0x94, 0xa8);
+pub const MUTED: Color32 = Color32::from_rgb(0x9d, 0xab, 0xc2);
 pub const RED: Color32 = Color32::from_rgb(0xf0, 0x5d, 0x66);
 pub const GREEN: Color32 = Color32::from_rgb(0x3f, 0xc0, 0x7f);
 pub const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xb8, 0x45);
@@ -172,7 +166,10 @@ pub fn card() -> Frame {
 
 /// The bar background tinted towards `color`, for banners.
 pub fn banner(color: Color32) -> Frame {
-    Frame::new().fill(color).inner_margin(Margin::symmetric(16, 10))
+    Frame::new()
+        .fill(BAR.lerp_to_gamma(color, 0.09))
+        .stroke(Stroke::new(1.0, BAR.lerp_to_gamma(color, 0.34)))
+        .inner_margin(Margin::symmetric(16, 8))
 }
 
 /// The dim bar background.
@@ -180,16 +177,47 @@ pub fn bar() -> Frame {
     Frame::new().fill(BAR).inner_margin(Margin::symmetric(16, 10))
 }
 
-/// A heading followed by a full-width neon card that glows with the accent.
+/// The strip behind the brand and top-level navigation.
+pub fn masthead(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let backdrop = ui.painter().add(egui::Shape::Noop);
+    let output = ui.horizontal(|ui| {
+        ui.set_min_width(ui.available_width());
+        contents(ui);
+    });
+    let rect = output.response.rect;
+    let painter = ui.painter_at(rect);
+    let tint = accent(ui);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), BAR.lerp_to_gamma(tint, 0.15));
+    mesh.colored_vertex(rect.right_top(), BAR.lerp_to_gamma(tint, 0.05));
+    mesh.colored_vertex(rect.right_bottom(), BAR);
+    mesh.colored_vertex(rect.left_bottom(), BAR.lerp_to_gamma(tint, 0.045));
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().set(backdrop, mesh);
+    if rect.width() >= 820.0 {
+        // These traces occupy the reserved space to the right of the tabs.
+        let end = rect.right_top() + Vec2::new(-2.0, 12.0);
+        for (offset, length, mix) in [(0.0, 116.0, 0.7), (6.0, 89.0, 0.47), (12.0, 57.0, 0.3)] {
+            let right = end + Vec2::new(0.0, offset);
+            let bevel = right - Vec2::new(length - 10.0, 0.0);
+            let points = vec![bevel - Vec2::new(9.0, -9.0), bevel, right];
+            painter.add(PathShape::line(points, Stroke::new(1.0, LINE.lerp_to_gamma(tint, mix))));
+        }
+    }
+}
+
+/// A heading and a bordered panel with an accent at its leading edge.
 pub fn section(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
-    ui.label(RichText::new(title.to_uppercase()).small().strong().color(MUTED));
-    let card_response = card().show(ui, |ui| {
+    ui.label(RichText::new(title).strong().color(TEXT));
+    let response = card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         contents(ui);
     });
-    let glow = card_response.response.rect.shrink(6.0);
-    neon_glow(ui.painter(), glow, accent(ui), 3.0);
+    let rect = response.response.rect;
+    let bar = Rect::from_min_size(rect.min + Vec2::new(10.0, 1.0), Vec2::new(34.0, 2.0));
+    ui.painter().rect_filled(bar, 1, accent(ui).lerp_to_gamma(STRONG, 0.2));
     ui.add_space(6.0);
 }
 
@@ -261,74 +289,284 @@ pub fn switch_row(ui: &mut Ui, title: &str, hint: &str, on: &mut bool) {
     });
 }
 
-/// Side-by-side choices where the selected one glows with the accent.
+/// Side-by-side choices that wrap with the available width.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) {
-    let color = accent(ui);
-    Frame::new().fill(ui.visuals().extreme_bg_color).corner_radius(10).inner_margin(3).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for &(option, label) in options {
-                let selected = *value == option;
-                let text_color = if selected { Color32::WHITE } else { MUTED };
-                let fill = if selected { color } else { Color32::TRANSPARENT };
-                let button = egui::Button::new(RichText::new(label).color(text_color)).fill(fill).stroke(if selected {
-                    Stroke::new(1.0, color)
-                } else {
-                    Stroke::NONE
-                });
-                if ui.add(button).clicked() {
-                    *value = option;
-                }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for &(option, label) in options {
+            if ui.add(MenuButton::new(label).selected(*value == option)).clicked() {
+                *value = option;
             }
-        });
+        }
     });
 }
 
-/// The main action of a screen: a neon button in the accent colour.
-pub fn primary(ui: &Ui, text: impl Into<String>) -> egui::Button<'static> {
-    let color = accent(ui);
-    egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(color).stroke(Stroke::NONE)
+pub fn primary(text: impl Into<Cow<'static, str>>) -> MenuButton<'static> {
+    MenuButton::new(text).primary()
 }
 
-/// An entry in a sidebar list, with an optional count on the right.
 pub fn nav_item(ui: &mut Ui, selected: bool, label: &str, count: Option<usize>) -> Response {
-    let color = accent(ui);
-    // Extra height so the neon glow stays inside this item's clip rect instead of
-    // being cut off at the edges or bleeding into neighbouring rows.
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
-    let fill = match (selected, response.hovered()) {
-        (true, _) => color.gamma_multiply(0.18),
-        (false, true) => CARD_HOVER,
-        _ => Color32::TRANSPARENT,
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, fill);
-    if selected {
-        neon_glow(&painter, rect.shrink(8.0), color, 5.0);
-        let mark = egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 10.0), Vec2::new(3.0, 14.0));
-        painter.rect_filled(mark, 2.0, color);
+    ui.add(MenuButton::new(label).selected(selected).row(ui.available_width(), count))
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Brand,
+    Library,
+    Settings,
+    Log,
+}
+
+impl Icon {
+    pub fn paint(self, painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+        let origin = center - Vec2::splat(size / 2.0);
+        let point = |x, y| origin + Vec2::new(x * size, y * size);
+        let stroke = Stroke::new(1.4, color);
+        let line = |a, b| painter.line_segment([a, b], stroke);
+        let path = |points: &[(f32, f32)]| {
+            painter.add(PathShape::line(points.iter().map(|&(x, y)| point(x, y)).collect(), stroke));
+        };
+        match self {
+            Self::Brand => {
+                path(&[(0.36, 0.10), (0.10, 0.10), (0.10, 0.36)]);
+                path(&[(0.64, 0.10), (0.90, 0.10), (0.90, 0.36)]);
+                path(&[(0.90, 0.64), (0.90, 0.90), (0.64, 0.90)]);
+                path(&[(0.36, 0.90), (0.10, 0.90), (0.10, 0.64)]);
+                path(&[(0.39, 0.31), (0.69, 0.50), (0.39, 0.69), (0.39, 0.31)]);
+            }
+            Self::Library => {
+                for y in [0.13, 0.57] {
+                    for x in [0.13, 0.57] {
+                        let rect = Rect::from_min_max(point(x, y), point(x + 0.30, y + 0.30));
+                        painter.rect_stroke(rect, 1, stroke, egui::StrokeKind::Inside);
+                    }
+                }
+            }
+            Self::Settings => {
+                for (y, x) in [(0.20, 0.39), (0.50, 0.65), (0.80, 0.47)] {
+                    line(point(0.09, y), point(0.91, y));
+                    painter.circle_filled(point(x, y), 2.1, color);
+                }
+            }
+            Self::Log => {
+                for (y, end) in [(0.22, 0.90), (0.50, 0.73), (0.78, 0.83)] {
+                    line(point(0.11, y), point(0.19, y));
+                    line(point(0.35, y), point(end, y));
+                }
+            }
+        }
     }
-    let mut right = rect.right() - 10.0;
-    if let Some(n) = count {
-        let used = painter.text(
-            egui::pos2(right, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            n,
-            FontId::proportional(12.0),
-            MUTED,
+}
+
+/// A native egui button with a bevel and a highlight that follows the pointer.
+pub struct MenuButton<'a> {
+    label: Cow<'a, str>,
+    icon: Option<Icon>,
+    count: Option<usize>,
+    min_size: Vec2,
+    padding: f32,
+    width: Option<f32>,
+    row: bool,
+    selected: Option<bool>,
+    tone: Option<Color32>,
+    primary: bool,
+}
+
+impl<'a> MenuButton<'a> {
+    pub fn new(label: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            label: label.into(),
+            icon: None,
+            count: None,
+            min_size: Vec2::new(0.0, 32.0),
+            padding: 12.0,
+            width: None,
+            row: false,
+            selected: None,
+            tone: None,
+            primary: false,
+        }
+    }
+
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+
+    pub fn tone(mut self, color: Color32) -> Self {
+        self.tone = Some(color);
+        self
+    }
+
+    pub fn min_size(mut self, size: Vec2) -> Self {
+        self.min_size = size.max(self.min_size);
+        self
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.padding = 5.0;
+        self.min_size.y = 28.0;
+        self
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+
+    fn row(mut self, width: f32, count: Option<usize>) -> Self {
+        self.row = true;
+        self.count = count;
+        self.width(width).min_size(Vec2::new(0.0, 34.0))
+    }
+}
+
+impl egui::Widget for MenuButton<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let label = self.label.as_ref();
+        let selected = self.selected == Some(true);
+        let tint = self.tone.unwrap_or_else(|| accent(ui));
+        let enabled = ui.is_enabled();
+        let contrast = tint.lerp_to_gamma(STRONG, 0.42);
+        let text = if self.primary || selected { STRONG } else { self.tone.map_or(TEXT, |_| contrast) };
+        let font = FontId::proportional(13.5);
+        let count = self.count.map(|n| ui.painter().layout_no_wrap(n.to_string(), FontId::monospace(11.0), MUTED));
+        let before = 12.0
+            + if self.icon.is_some() {
+                23.0
+            } else if self.row {
+                3.0
+            } else {
+                0.0
+            };
+        let after = self.padding + count.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+        let available = ui.available_width();
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text);
+        // In a wrapping row, the next line gives an ordinary button its natural width.
+        // Fixed-width rows and tabs stay in their column.
+        let max_width =
+            self.width.unwrap_or_else(|| ui.max_rect().width()).min(if self.row { available } else { f32::INFINITY });
+        job.wrap = egui::text::TextWrapping::truncate_at_width((max_width - before - after).max(0.0));
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let width = self.width.unwrap_or(galley.size().x + before + after).max(self.min_size.x).min(max_width);
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, self.min_size.y), Sense::click());
+        response.widget_info(|| match self.selected {
+            Some(selected) => egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label),
+            None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, label),
+        });
+        if ui.is_rect_visible(rect) && rect.width() >= 2.0 {
+            let painter = ui.painter_at(rect);
+            let face = rect.shrink(0.8);
+            let bevel = 8.0_f32.min(face.width() / 2.0);
+            let corners = [
+                face.left_top(),
+                face.right_top() - Vec2::new(bevel, 0.0),
+                face.right_top() + Vec2::new(0.0, bevel),
+                face.right_bottom(),
+                face.left_bottom(),
+            ];
+            let pressed = response.is_pointer_button_down_on();
+            let active = enabled && (self.primary || selected || pressed);
+            let focus = response.has_focus();
+            let fill = if self.row && !active { BAR } else { CONTROL };
+            let fill = fill.lerp_to_gamma(
+                tint,
+                if pressed {
+                    0.38
+                } else if active {
+                    0.24
+                } else {
+                    0.0
+                },
+            );
+            let edge = if focus {
+                STRONG
+            } else if active {
+                LINE.lerp_to_gamma(contrast, 0.55)
+            } else if self.row && !response.hovered() {
+                fill
+            } else {
+                LINE
+            };
+            painter.add(PathShape::convex_polygon(corners.to_vec(), fill, Stroke::new(1.0, edge)));
+            if let Some(pointer) = response.hover_pos() {
+                paint_highlight(&painter, face, &corners, pointer, fill, contrast);
+            }
+            if selected {
+                let indicator = Rect::from_min_size(face.left_center() + Vec2::new(2.0, -7.0), Vec2::new(2.0, 14.0));
+                painter.rect_filled(indicator, 1, contrast);
+            }
+            let x = if self.row {
+                rect.left() + before
+            } else {
+                rect.center().x - galley.size().x / 2.0 + (before - after) / 2.0
+            };
+            if let Some(icon) = self.icon {
+                icon.paint(&painter, egui::pos2(x - 13.0, rect.center().y), 15.0, contrast);
+            }
+            let y = rect.center().y - galley.size().y / 2.0;
+            painter.galley(egui::pos2(x, y), galley, text);
+            if let Some(count) = count {
+                let pos = rect.right_center() - Vec2::new(10.0 + count.size().x, count.size().y / 2.0);
+                painter.galley(pos, count, MUTED);
+            }
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+}
+
+/// Only a hovered button builds this small mesh. All vertices stay within the
+/// beveled outline, including when the pointer approaches an edge or corner.
+fn paint_highlight(
+    painter: &egui::Painter,
+    face: Rect,
+    corners: &[Pos2; 5],
+    pointer: Pos2,
+    fill: Color32,
+    tint: Color32,
+) {
+    let hot = face.clamp(pointer);
+    let hot = hot.lerp(face.center(), 0.08);
+    // Project points in the clipped corner back onto the bevel.
+    let diagonal = corners[2].x - corners[1].x;
+    let cut = (hot.x - corners[1].x - (hot.y - face.top())).clamp(0.0, diagonal);
+    let hot = hot + Vec2::new(-cut, cut) * 0.5;
+    let mut mesh =
+        egui::Mesh { vertices: Vec::with_capacity(11), indices: Vec::with_capacity(45), ..Default::default() };
+    mesh.colored_vertex(hot, fill.lerp_to_gamma(tint, 0.54));
+    let glow = fill.lerp_to_gamma(tint, 0.28);
+    for &corner in corners {
+        mesh.colored_vertex(hot.lerp(corner, 0.36), glow);
+    }
+    for &corner in corners {
+        mesh.colored_vertex(corner, fill);
+    }
+    for i in 0..5 {
+        let a = i + 1;
+        let b = (i + 1) % 5 + 1;
+        mesh.add_triangle(0, a, b);
+        mesh.add_triangle(a, a + 5, b + 5);
+        mesh.add_triangle(a, b + 5, b);
+    }
+    painter.add(mesh);
+    let left = (hot.x - 13.0).max(face.left() + 2.0);
+    let right = (hot.x + 13.0).min(face.right() - 2.0);
+    if right > left {
+        painter.line_segment(
+            [egui::pos2(left, face.bottom() - 1.0), egui::pos2(right, face.bottom() - 1.0)],
+            Stroke::new(1.0, tint),
         );
-        right = used.left() - 8.0;
     }
-    let mut job = egui::text::LayoutJob::simple_singleline(
-        label.to_string(),
-        FontId::proportional(14.0),
-        if selected { STRONG } else { TEXT },
-    );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(right - rect.left() - 12.0);
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    painter.galley(egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A small coloured pill, e.g. the state of a check.
@@ -341,66 +579,128 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
     );
 }
 
-/// Hue/saturation/value colour wheel. Picking a colour updates `color` in place.
-pub fn color_wheel(ui: &mut Ui, color: &mut Color32) -> Response {
-    let (mut hue, _s, mut value, _a) = hsva_of(*color);
+/// Hue and brightness picker for the accent. Opening the picker leaves the saved
+/// colour intact, including its saturation.
+pub fn color_wheel(ui: &mut Ui, color: &mut Color32) {
+    let (mut hue, mut saturation, mut value, _) = hsva_of(*color);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])).monospace().color(STRONG));
+        ui.label(RichText::new(format!("Hue {:.0}° · Brightness {:.0}%", hue, value * 100.0)).small().color(MUTED));
+    });
+    let width = ui.available_width();
+    let mut brightness_changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = (width - 88.0).clamp(36.0, 132.0);
+        brightness_changed = ui
+            .add(
+                egui::Slider::new(&mut value, 0.35..=1.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .text("Brightness")
+                    .show_value(false),
+            )
+            .changed();
+    });
 
-    // Readouts and brightness slider at the top.
-    ui.add_space(4.0);
-    ui.label(RichText::new(format!("Hue {:.0}°  Brightness {:.0}%", hue, value * 100.0)).small().color(MUTED));
-    ui.add_space(2.0);
-    ui.label(RichText::new(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])).monospace().color(STRONG));
-    ui.add_space(6.0);
-
-    // Brightness slider.
-    ui.add(egui::Slider::new(&mut value, 0.35..=1.0).text("Brightness"));
-    *color = hsv_to_rgb(hue, 1.0, value);
-
-    ui.add_space(8.0);
-
-    // Wheel below the controls.
-    let desired = Vec2::new(210.0, 185.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    let wheel = rect.shrink(10.0);
-    let center = wheel.center();
-    let outer = wheel.width() * 0.44;
-    let inner = outer * 0.52;
-
-    // Sectors of the hue wheel.
-    let sectors = 96;
-    for i in 0..sectors {
-        let a1 = i as f32 / sectors as f32 * TAU;
-        let a2 = ((i + 1) as f32 / sectors as f32) * TAU;
-        let fill = hsv_to_rgb(a1 / TAU * 360.0, 1.0, 1.0);
-        let points = vec![
-            center,
-            Pos2::new(center.x + a1.cos() * outer, center.y + a1.sin() * outer),
-            Pos2::new(center.x + a2.cos() * outer, center.y + a2.sin() * outer),
-        ];
-        painter.add(egui::epaint::Shape::Path(PathShape {
-            points,
-            closed: true,
-            fill,
-            stroke: Stroke::new(0.0, Color32::TRANSPARENT).into(),
-        }));
-    }
-    // Inner circle turns the disc into a ring; painted with the current colour.
-    painter.circle_filled(center, inner, *color);
-
-    // Interaction: drag on the wheel to pick hue.
+    let size = width.clamp(1.0, 176.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
+    let center = rect.center();
+    let outer = size * 0.46;
+    let inner = outer * 0.56;
+    let mut picked = false;
     if let Some(pos) = response.interact_pointer_pos() {
         let offset = pos - center;
-        let dist = offset.length();
-        if dist > inner && dist <= outer {
-            let h = offset.y.atan2(offset.x).to_degrees().rem_euclid(360.0);
-            hue = h;
-            *color = hsv_to_rgb(hue, 1.0, value);
+        let distance = offset.length();
+        if distance > inner && distance <= outer {
+            hue = offset.y.atan2(offset.x).to_degrees().rem_euclid(360.0);
+            saturation = 1.0;
+            value = value.max(0.35);
+            picked = true;
         }
-        if response.dragged() {
-            ui.ctx().request_repaint();
+    }
+    if brightness_changed || picked {
+        *color = hsv_to_rgb(hue, saturation, value);
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    const SECTORS: usize = 96;
+    static RING: OnceLock<[(Vec2, Color32); SECTORS]> = OnceLock::new();
+    let ring = RING.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let fraction = i as f32 / SECTORS as f32;
+            let (sin, cos) = (fraction * TAU).sin_cos();
+            (Vec2::new(cos, sin), hsv_to_rgb(fraction * 360.0, 1.0, 1.0))
+        })
+    });
+    let painter = ui.painter_at(rect);
+    let mut mesh = egui::Mesh {
+        vertices: Vec::with_capacity(SECTORS * 2),
+        indices: Vec::with_capacity(SECTORS * 6),
+        ..Default::default()
+    };
+    for &(dir, tint) in ring {
+        mesh.colored_vertex(center + dir * inner, tint);
+        mesh.colored_vertex(center + dir * outer, tint);
+    }
+    for i in 0..SECTORS as u32 {
+        let here = i * 2;
+        let next = ((i + 1) % SECTORS as u32) * 2;
+        mesh.add_triangle(here, here + 1, next);
+        mesh.add_triangle(here + 1, next + 1, next);
+    }
+    painter.add(mesh);
+    painter.circle_filled(center, inner * 0.77, *color);
+    let (sin, cos) = hue.to_radians().sin_cos();
+    let marker = center + Vec2::new(cos, sin) * ((inner + outer) / 2.0);
+    painter.circle_stroke(marker, 4.2, Stroke::new(2.0, BAR));
+    painter.circle_stroke(marker, 3.2, Stroke::new(1.2, STRONG));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_accent_picker_preserves_the_saved_colour() {
+        let ctx = egui::Context::default();
+        for saved in [DEFAULT_ACCENT, Color32::from_rgb(22, 39, 67)] {
+            let mut color = saved;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| color_wheel(ui, &mut color));
+            output.textures_delta.clear();
+            assert_eq!(color, saved);
         }
     }
 
-    response
+    #[test]
+    fn button_highlight_tracks_the_pointer_and_stays_inside() {
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut rect = Rect::NOTHING;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                rect = ui.add(MenuButton::new("Settings").width(112.0)).rect;
+            });
+            output.textures_delta.clear();
+            (output, rect)
+        };
+        let (idle, rect) = frame(Vec::new());
+        assert!(!idle.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::Mesh(_))));
+        let (left, _) = frame(vec![egui::Event::PointerMoved(rect.left_top() + Vec2::new(12.0, 8.0))]);
+        let (right, _) = frame(vec![egui::Event::PointerMoved(rect.right_bottom() - Vec2::new(12.0, 6.0))]);
+        let hot = |output: egui::FullOutput| {
+            let mesh = output
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .expect("hover highlight");
+            assert!(mesh.vertices.iter().all(|vertex| rect.contains(vertex.pos)));
+            mesh.vertices[0].pos
+        };
+        let left = hot(left);
+        let right = hot(right);
+        assert!(left.x < right.x && left.y < right.y);
+    }
 }

@@ -11,7 +11,7 @@ use crate::hotkey::{Hotkey, Hotkeys, Mode};
 use crate::library::{self, Entry, MediaKind};
 use crate::player::Player;
 use crate::recorder::{self, Choice, SysInfo};
-use crate::theme::{self, GREEN, MUTED, RED, STRONG, YELLOW};
+use crate::theme::{self, GREEN, Icon, MUTED, MenuButton, RED, STRONG, YELLOW};
 use crate::timeline::{self, Grab, Waveforms};
 use crate::tray::Tray;
 use crate::util::{self, MediaInfo};
@@ -26,9 +26,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const CARD_W: f32 = 240.0;
-const THUMB_H: f32 = CARD_W * 9.0 / 16.0;
-const CARD_H: f32 = THUMB_H + 54.0;
+const CARD_W: f32 = 232.0;
+const LIBRARY_SIDEBAR_WIDTH: f32 = 192.0;
+const LIBRARY_SIDEBAR_BREAKPOINT: f32 = 990.0;
+const SETTINGS_SIDEBAR_WIDTH: f32 = 188.0;
 /// The narrowest the clip editor gets.
 const EDITOR_MIN: f32 = 250.0;
 /// Limits of the interface size setting.
@@ -40,6 +41,14 @@ enum Tab {
     Library,
     Settings,
     Log,
+}
+
+impl Tab {
+    const ALL: [(Self, &str, Icon); 3] = [
+        (Self::Library, "Library", Icon::Library),
+        (Self::Settings, "Settings", Icon::Settings),
+        (Self::Log, "Log", Icon::Log),
+    ];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +81,58 @@ enum Filter {
     Recordings,
     Screenshots,
     Favorites,
+}
+
+impl Filter {
+    const ALL: [(Self, &str); 5] = [
+        (Self::All, "Everything"),
+        (Self::Clips, "Clips"),
+        (Self::Recordings, "Recordings"),
+        (Self::Screenshots, "Screenshots"),
+        (Self::Favorites, "Favorites"),
+    ];
+
+    fn label(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+}
+
+#[derive(Default)]
+struct LibrarySummary {
+    counts: [usize; Filter::ALL.len()],
+    games: Vec<(String, usize)>,
+    size: u64,
+}
+
+impl LibrarySummary {
+    fn from_entries(entries: &[Entry]) -> Self {
+        let mut summary = Self::default();
+        let mut games = HashMap::new();
+        summary.counts[Filter::All as usize] = entries.len();
+        for entry in entries {
+            let kind = match entry.kind {
+                MediaKind::Clip => Filter::Clips,
+                MediaKind::Recording => Filter::Recordings,
+                MediaKind::Screenshot => Filter::Screenshots,
+            };
+            summary.counts[kind as usize] += 1;
+            summary.counts[Filter::Favorites as usize] += usize::from(entry.favorite);
+            summary.size += entry.size;
+            if !entry.game.is_empty() {
+                *games.entry(entry.game.as_str()).or_insert(0) += 1;
+            }
+        }
+        summary.games = games.into_iter().map(|(name, count)| (name.to_owned(), count)).collect();
+        summary.games.sort_by_cached_key(|(name, _)| (name.to_lowercase(), name.clone()));
+        summary
+    }
+}
+
+struct FilteredLibrary {
+    kind: Filter,
+    game: Option<String>,
+    search: String,
+    entries: Rc<[Entry]>,
 }
 
 enum Thumb {
@@ -157,6 +218,8 @@ pub struct NimbleClipsApp {
     game: Option<String>,
     search: String,
     entries: Vec<Entry>,
+    library_summary: LibrarySummary,
+    filtered_library: Option<FilteredLibrary>,
     last_scan: Option<Instant>,
     thumbs: HashMap<PathBuf, Thumb>,
     thumb_tx: Sender<PathBuf>,
@@ -185,9 +248,6 @@ pub struct NimbleClipsApp {
     bulk_game: String,
     /// The clip view fills the window instead of sharing it with the grid.
     expanded: bool,
-    /// Narrow sidebars so the content breathes on half-screen windows.
-    library_sidebar_collapsed: bool,
-    settings_sidebar_collapsed: bool,
     first_frame: bool,
     start_minimized: bool,
     /// Pending notification-sound trim, shown as a small modal.
@@ -238,6 +298,8 @@ impl NimbleClipsApp {
             game: None,
             search: String::new(),
             entries: Vec::new(),
+            library_summary: LibrarySummary::default(),
+            filtered_library: None,
             last_scan: None,
             thumbs: HashMap::new(),
             thumb_tx,
@@ -261,8 +323,6 @@ impl NimbleClipsApp {
             confirm_bulk_delete: false,
             bulk_game: String::new(),
             expanded: false,
-            library_sidebar_collapsed: false,
-            settings_sidebar_collapsed: false,
             first_frame: true,
             sound_trim: None,
             sound_decode: None,
@@ -322,7 +382,7 @@ impl NimbleClipsApp {
                     ui.horizontal_wrapped(|ui| {
                         let kind = if update.prerelease { "pre-release " } else { "" };
                         ui.colored_label(STRONG, format!("NimbleClips {kind}{} is available.", update.version));
-                        if ui.add(theme::primary(ui, "See what's new")).clicked() {
+                        if ui.add(theme::primary("See what's new")).clicked() {
                             util::open_url(&update.url);
                         }
                         if ui.button("Not now").clicked() {
@@ -388,8 +448,11 @@ impl NimbleClipsApp {
         }
         for (path, img, duration) in std::mem::take(&mut *self.thumb_done.lock().unwrap()) {
             if let Some(d) = duration {
-                if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
+                if let Some(e) = self.entries.iter_mut().find(|e| e.path == path)
+                    && e.duration != Some(d)
+                {
                     e.duration = Some(d);
+                    self.filtered_library = None;
                 }
                 self.shared.library.lock().unwrap().update(&path, |m| m.duration = Some(d));
             }
@@ -426,6 +489,8 @@ impl NimbleClipsApp {
     fn rescan(&mut self) {
         let root = self.shared.config().output_dir;
         self.entries = library::scan(&root, &self.shared.library.lock().unwrap());
+        self.library_summary = LibrarySummary::from_entries(&self.entries);
+        self.filtered_library = None;
         self.last_scan = Some(Instant::now());
         let present: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         self.thumbs.retain(|p, _| present.contains(p));
@@ -509,71 +574,149 @@ impl NimbleClipsApp {
 
     // ------------------------------------------------------------ top bar
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let status = self.shared.status.lock().unwrap().clone();
+    fn top_bar(&mut self, ui: &mut egui::Ui, status: &Status) {
+        let width = ui.available_width();
         let cfg = self.shared.config();
-        // Narrow windows (or large interface sizes) give the buttons a line of their own.
-        let wide = ui.available_width() >= 760.0;
-        ui.horizontal(|ui| {
-            // As tall as the tabs, so the name is centred beside them.
-            ui.set_min_height(34.0);
-            ui.label(RichText::new("NimbleClips").size(19.0).strong().color(STRONG));
-            ui.add_space(10.0);
-            theme::segmented(
-                ui,
-                &mut self.tab,
-                &[(Tab::Library, "Library"), (Tab::Settings, "Settings"), (Tab::Log, "Log")],
-            );
-            if wide {
-                self.actions(ui, &status, &cfg);
-            }
+        if ui.ctx().content_rect().height() < 290.0 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                self.tab_buttons(ui, None);
+                let color = if status.recording_since.is_some() {
+                    RED
+                } else if status.running {
+                    GREEN
+                } else if status.starting {
+                    YELLOW
+                } else {
+                    theme::accent(ui)
+                };
+                let capture = ui.add(MenuButton::new("Capture").tone(color).compact());
+                egui::Popup::menu(&capture).show(|ui| {
+                    ui.set_min_width(190.0_f32.min(ui.ctx().content_rect().width() - 20.0));
+                    self.capture_status(ui, status);
+                    theme::divider(ui);
+                    self.actions(ui, status, &cfg);
+                });
+            });
+            return;
+        }
+
+        if width >= 510.0 {
+            theme::masthead(ui, |ui| {
+                let start = ui.max_rect().left();
+                Self::brand(ui);
+                let nav_start = if width >= 820.0 { start + (width - 312.0) / 2.0 } else { ui.cursor().left() + 12.0 };
+                ui.add_space((nav_start - ui.cursor().left()).max(0.0));
+                self.tabs(ui, 100.0);
+            });
+        } else {
+            ui.horizontal(Self::brand);
+            self.tabs(ui, ((width - 12.0) / 3.0).clamp(0.0, 100.0));
+        }
+
+        egui::Frame::new()
+            .fill(theme::BG)
+            .stroke(egui::Stroke::new(1.0, theme::LINE))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if ui.available_width() >= 720.0 {
+                    ui.horizontal(|ui| {
+                        // Reserve the same space for capture actions when recording starts.
+                        let width = ui.available_width() - 375.0;
+                        ui.allocate_ui(Vec2::new(width, 32.0), |ui| self.capture_status(ui, status));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.actions(ui, status, &cfg);
+                        });
+                    });
+                } else {
+                    self.capture_status(ui, status);
+                    ui.horizontal_wrapped(|ui| self.actions(ui, status, &cfg));
+                }
+            });
+    }
+
+    fn brand(ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+        let accent = theme::accent(ui).lerp_to_gamma(STRONG, 0.35);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect.shrink(1.0), 6, theme::CONTROL);
+        painter.rect_stroke(rect.shrink(1.0), 6, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+        Icon::Brand.paint(&painter, rect.center(), 21.0, accent);
+        ui.label(RichText::new("NimbleClips").size(21.0).strong().color(STRONG));
+    }
+
+    fn tabs(&mut self, ui: &mut egui::Ui, width: f32) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            self.tab_buttons(ui, Some(width));
         });
-        ui.add_space(2.0);
-        // Second line: whether the buffer is running, and the switch for it.
-        ui.horizontal(|ui| {
-            let (color, text) = if let Some(since) = status.recording_since {
-                (RED, format!("Recording {}", util::fmt_duration(since.elapsed().as_secs_f64())))
-            } else if status.running {
-                (GREEN, "Replay buffer on".to_string())
-            } else if status.starting {
-                (YELLOW, "Starting…".to_string())
+    }
+
+    fn tab_buttons(&mut self, ui: &mut egui::Ui, width: Option<f32>) {
+        for (tab, label, icon) in Tab::ALL {
+            let mut button = MenuButton::new(label).selected(self.tab == tab);
+            if let Some(width) = width {
+                button = button.width(width).min_size(Vec2::new(0.0, 36.0));
+                if width >= 90.0 {
+                    button = button.icon(icon);
+                } else {
+                    button = button.compact().min_size(Vec2::new(0.0, 36.0));
+                }
             } else {
-                (MUTED, "Replay buffer off".to_string())
-            };
+                button = button.compact();
+            }
+            if ui.add(button).clicked() {
+                self.tab = tab;
+            }
+        }
+    }
+
+    fn capture_status(&self, ui: &mut egui::Ui, status: &Status) {
+        let (color, text) = if let Some(since) = status.recording_since {
+            (RED, format!("Recording {}", util::fmt_duration(since.elapsed().as_secs_f64())))
+        } else if status.running {
+            (GREEN, "Replay buffer on".to_owned())
+        } else if status.starting {
+            (YELLOW, "Starting replay buffer".to_owned())
+        } else {
+            (MUTED, "Replay buffer off".to_owned())
+        };
+        ui.horizontal(|ui| {
             let mut on = status.running || status.starting;
             if theme::switch(ui, &mut on).on_hover_text("Turn the replay buffer on or off").changed() {
                 self.send(if on { Cmd::StartBuffer } else { Cmd::StopBuffer });
             }
-            theme::pill(ui, &text, color);
-            if status.running {
-                ui.add(egui::Label::new(RichText::new(&status.description).small().color(MUTED)).truncate());
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, color);
+            ui.add(egui::Label::new(RichText::new(&text).small().strong().color(color)).truncate()).on_hover_text(text);
+            if status.running && !status.description.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&status.description).small().color(MUTED)).truncate())
+                    .on_hover_text(&status.description);
             } else if let Some(err) = &status.error {
-                let first = err.lines().next().unwrap_or("").to_string();
-                ui.add(egui::Label::new(RichText::new(first).color(RED)).truncate()).on_hover_text(err);
+                let first = err.lines().next().unwrap_or("");
+                ui.add(egui::Label::new(RichText::new(first).small().color(RED)).truncate()).on_hover_text(err);
             }
         });
-        if !wide {
-            ui.horizontal(|ui| self.actions(ui, &status, &cfg));
-        }
     }
 
-    /// Save, record and screenshot, laid out from the right.
     fn actions(&self, ui: &mut egui::Ui, status: &Status, cfg: &Config) {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clip = theme::primary(ui, format!("Save last {}", fmt_secs(cfg.clip_seconds)));
-            if ui.add_enabled(status.running, clip).clicked() {
-                self.send(Cmd::SaveClip(0));
-            }
-            let recording = status.recording_since.is_some();
-            let label = if recording { "Stop recording" } else { "Record" };
-            let color = if recording { RED } else { theme::TEXT };
-            if ui.add_enabled(status.running, egui::Button::new(RichText::new(label).color(color))).clicked() {
-                self.send(Cmd::ToggleRecording);
-            }
-            if ui.add_enabled(status.running, egui::Button::new("Screenshot")).clicked() {
-                self.send(Cmd::Screenshot);
-            }
-        });
+        let clip = theme::primary(format!("Save last {}", fmt_secs(cfg.clip_seconds)));
+        if ui.add_enabled(status.running, clip).clicked() {
+            self.send(Cmd::SaveClip(0));
+            ui.close_kind(egui::UiKind::Menu);
+        }
+        let recording = status.recording_since.is_some();
+        let record = if recording { MenuButton::new("Stop recording").tone(RED) } else { MenuButton::new("Record") };
+        if ui.add_enabled(status.running, record).clicked() {
+            self.send(Cmd::ToggleRecording);
+            ui.close_kind(egui::UiKind::Menu);
+        }
+        if ui.add_enabled(status.running, MenuButton::new("Screenshot")).clicked() {
+            self.send(Cmd::Screenshot);
+            ui.close_kind(egui::UiKind::Menu);
+        }
     }
 
     /// Progress and messages, floating in the corner.
@@ -590,10 +733,10 @@ impl NimbleClipsApp {
             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                const WIDTH: f32 = 320.0;
+                let width = (ctx.content_rect().width() - 64.0).clamp(0.0, 320.0);
                 for j in &jobs_now {
                     theme::card().show(ui, |ui| {
-                        ui.set_width(WIDTH);
+                        ui.set_width(width);
                         ui.label(&j.label);
                         match &j.result {
                             Some(Err(e)) => {
@@ -611,7 +754,7 @@ impl NimbleClipsApp {
                 for (msg, err, _) in &self.toasts {
                     let color = if *err { RED } else { GREEN };
                     theme::card().stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.7))).show(ui, |ui| {
-                        ui.set_width(WIDTH);
+                        ui.set_width(width);
                         ui.label(RichText::new(msg.lines().next().unwrap_or("")).color(STRONG));
                     });
                 }
@@ -623,9 +766,17 @@ impl NimbleClipsApp {
 
     // ------------------------------------------------------------ library
 
-    fn visible_entries(&self) -> Vec<Entry> {
-        let q = self.search.to_lowercase();
-        self.entries
+    fn visible_entries(&mut self) -> Rc<[Entry]> {
+        if let Some(cached) = &self.filtered_library
+            && cached.kind == self.filter
+            && cached.game == self.game
+            && cached.search == self.search
+        {
+            return cached.entries.clone();
+        }
+        let query = self.search.to_lowercase();
+        let entries: Rc<[Entry]> = self
+            .entries
             .iter()
             .filter(|e| match self.filter {
                 Filter::All => true,
@@ -634,82 +785,186 @@ impl NimbleClipsApp {
                 Filter::Screenshots => e.kind == MediaKind::Screenshot,
                 Filter::Favorites => e.favorite,
             })
-            .filter(|e| self.game.as_ref().is_none_or(|g| &e.game == g))
-            .filter(|e| q.is_empty() || e.name().to_lowercase().contains(&q) || e.game.to_lowercase().contains(&q))
+            .filter(|e| self.game.as_ref().is_none_or(|game| &e.game == game))
+            .filter(|e| {
+                query.is_empty() || e.name().to_lowercase().contains(&query) || e.game.to_lowercase().contains(&query)
+            })
             .cloned()
-            .collect()
+            .collect();
+        self.filtered_library = Some(FilteredLibrary {
+            kind: self.filter,
+            game: self.game.clone(),
+            search: self.search.clone(),
+            entries: entries.clone(),
+        });
+        entries
     }
 
-    fn library_sidebar(&mut self, ui: &mut egui::Ui) {
+    fn library_search(&mut self, ui: &mut egui::Ui) {
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Search clips…")
+                .hint_text("Search the library…")
                 .margin(egui::Margin::symmetric(10, 7))
                 .desired_width(f32::INFINITY),
         );
-        ui.add_space(4.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let count = |k: Option<MediaKind>| self.entries.iter().filter(|e| k.is_none_or(|k| e.kind == k)).count();
-        let favs = self.entries.iter().filter(|e| e.favorite).count();
-        for (f, label, n) in [
-            (Filter::All, "Everything", count(None)),
-            (Filter::Clips, "Clips", count(Some(MediaKind::Clip))),
-            (Filter::Recordings, "Recordings", count(Some(MediaKind::Recording))),
-            (Filter::Screenshots, "Screenshots", count(Some(MediaKind::Screenshot))),
-            (Filter::Favorites, "Favorites", favs),
-        ] {
-            if theme::nav_item(ui, self.filter == f, label, Some(n)).clicked() {
-                self.filter = f;
+    }
+
+    fn library_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Filters").strong().color(STRONG));
+        self.library_search(ui);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for (filter, label) in Filter::ALL {
+            let count = self.library_summary.counts[filter as usize];
+            if theme::nav_item(ui, self.filter == filter, label, Some(count)).clicked() {
+                self.filter = filter;
             }
         }
-        let mut games: Vec<(String, usize)> = Vec::new();
-        for e in &self.entries {
-            if e.game.is_empty() {
-                continue;
-            }
-            match games.iter_mut().find(|(g, _)| g == &e.game) {
-                Some((_, n)) => *n += 1,
-                None => games.push((e.game.clone(), 1)),
+        if !self.library_summary.games.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Games & apps").strong().color(STRONG));
+            self.library_games(ui);
+        }
+    }
+
+    fn library_games(&mut self, ui: &mut egui::Ui) -> bool {
+        if theme::nav_item(ui, self.game.is_none(), "All games & apps", None).clicked() {
+            self.game = None;
+            return true;
+        }
+        for (game, count) in &self.library_summary.games {
+            let selected = self.game.as_ref() == Some(game);
+            if theme::nav_item(ui, selected, game, Some(*count)).on_hover_text(game).clicked() {
+                self.game = if selected { None } else { Some(game.clone()) };
+                return true;
             }
         }
-        games.sort_by_key(|a| a.0.to_lowercase());
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            if ui.add(egui::Button::new("Open clips folder").min_size(Vec2::new(ui.available_width(), 0.0))).clicked() {
-                let dir = self.shared.config().output_dir;
-                let _ = std::fs::create_dir_all(&dir);
-                util::open_path(&dir);
-            }
-            let total: u64 = self.entries.iter().map(|e| e.size).sum();
-            ui.label(
-                RichText::new(format!("{} files · {}", self.entries.len(), util::human_size(total)))
-                    .small()
-                    .color(MUTED),
-            );
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                if games.is_empty() {
-                    return;
-                }
-                ui.add_space(10.0);
-                ui.label(RichText::new("GAMES & APPS").small().strong().color(MUTED));
-                egui::ScrollArea::vertical().id_salt("games").show(ui, |ui| {
-                    if theme::nav_item(ui, self.game.is_none(), "All", None).clicked() {
-                        self.game = None;
-                    }
-                    for (g, n) in games {
-                        let sel = self.game.as_ref() == Some(&g);
-                        if theme::nav_item(ui, sel, &g, Some(n)).clicked() {
-                            self.game = if sel { None } else { Some(g) };
+        false
+    }
+
+    fn compact_library_filters(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let width = ui.max_rect().width();
+            egui::ComboBox::from_id_salt("library-kind")
+                .width(142.0_f32.min(width))
+                .selected_text(self.filter.label())
+                .show_ui(ui, |ui| {
+                    for (filter, label) in Filter::ALL {
+                        if theme::nav_item(
+                            ui,
+                            self.filter == filter,
+                            label,
+                            Some(self.library_summary.counts[filter as usize]),
+                        )
+                        .clicked()
+                        {
+                            self.filter = filter;
+                            ui.close();
                         }
                     }
                 });
-            });
+            if self.game.is_some() || !self.library_summary.games.is_empty() {
+                let label = self.game.as_deref().unwrap_or("All games & apps");
+                egui::ComboBox::from_id_salt("library-game")
+                    .width(156.0_f32.min(width))
+                    .selected_text(truncate(label, 24))
+                    .show_ui(ui, |ui| {
+                        if self.library_games(ui) {
+                            ui.close();
+                        }
+                    });
+            }
+            if ui.add(MenuButton::new("Open clips folder")).clicked() {
+                self.open_clips_folder();
+            }
+        });
+        self.library_search(ui);
+    }
+
+    fn open_clips_folder(&self) {
+        let dir = self.shared.config().output_dir;
+        let _ = std::fs::create_dir_all(&dir);
+        util::open_path(&dir);
+    }
+
+    fn library_view(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        let side = theme::bar().inner_margin(egui::Margin::symmetric(12, 12));
+        let can_split = width >= 760.0 && editor_room(width) >= EDITOR_MIN;
+        let full_editor = self.editor.is_some() && (self.expanded || !can_split);
+        let compact = width < LIBRARY_SIDEBAR_BREAKPOINT;
+        if !full_editor && !compact {
+            egui::Panel::left("filters").resizable(false).exact_size(LIBRARY_SIDEBAR_WIDTH).frame(side).show(
+                ui,
+                |ui| {
+                    egui::Panel::bottom("library-folder")
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 5)))
+                        .show(ui, |ui| {
+                            if ui.add(MenuButton::new("Open clips folder").width(ui.available_width())).clicked() {
+                                self.open_clips_folder();
+                            }
+                        });
+                    egui::ScrollArea::vertical().show(ui, |ui| self.library_sidebar(ui));
+                },
+            );
+        }
+        if self.editor.is_some() && !full_editor {
+            let room = ui.available_width() - CARD_W - 48.0;
+            egui::Panel::right("editor")
+                .resizable(true)
+                .default_size(400.0_f32.min(room))
+                .size_range(EDITOR_MIN..=room)
+                .frame(side)
+                .show(ui, |ui| {
+                    // Draw in a child so the editor doesn't widen the panel that sizes it.
+                    let area = ui.available_rect_before_wrap();
+                    ui.allocate_rect(area, egui::Sense::hover());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                    child.set_clip_rect(area.expand(4.0).intersect(ui.clip_rect()));
+                    self.editor_panel(&mut child, true);
+                });
+        }
+        let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
+        egui::CentralPanel::default().frame(center).show(ui, |ui| {
+            if full_editor {
+                self.editor_panel(ui, can_split);
+            } else {
+                self.library_grid(ui, compact);
+            }
         });
     }
 
-    fn library_grid(&mut self, ui: &mut egui::Ui) {
+    fn library_grid(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let short = ui.available_height() < 200.0;
+        if compact && !short {
+            self.compact_library_filters(ui);
+        }
         let items = self.visible_entries();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Clip library").size(if short { 18.0 } else { 23.0 }).strong().color(STRONG));
+            if compact && short {
+                let button = ui.add(MenuButton::new("Filters").compact());
+                egui::Popup::menu(&button).show(|ui| {
+                    ui.set_width(ui.ctx().content_rect().width().min(350.0) - 32.0);
+                    self.compact_library_filters(ui);
+                });
+            }
+            let count = if short && items.len() == self.entries.len() {
+                format!("{} files", items.len())
+            } else if short {
+                format!("{} of {}", items.len(), self.entries.len())
+            } else if items.len() == self.entries.len() {
+                format!("{} files · {}", items.len(), util::human_size(self.library_summary.size))
+            } else {
+                format!("{} of {} files", items.len(), self.entries.len())
+            };
+            ui.label(RichText::new(count).small().monospace().color(MUTED));
+        });
+        theme::divider(ui);
         // Never act on something a filter has hidden.
-        self.picked.retain(|p| items.iter().any(|e| &e.path == p));
+        if !self.picked.is_empty() {
+            let visible: HashSet<_> = items.iter().map(|e| &e.path).collect();
+            self.picked.retain(|path| visible.contains(path));
+        }
         self.selection_keys(ui, &items);
         if !self.picked.is_empty() {
             self.selection_bar(ui, &items);
@@ -721,7 +976,11 @@ impl NimbleClipsApp {
                 let title = if filtered { "Nothing matches" } else { "No clips yet" };
                 ui.label(RichText::new(title).heading().color(STRONG));
                 if filtered {
-                    ui.label(RichText::new("Try another filter or search.").color(MUTED));
+                    if ui.add(MenuButton::new("Clear search and filters")).clicked() {
+                        self.search.clear();
+                        self.filter = Filter::All;
+                        self.game = None;
+                    }
                     return;
                 }
                 let hk = self
@@ -739,18 +998,21 @@ impl NimbleClipsApp {
             });
             return;
         }
-        let spacing = 14.0;
-        let cols = (((ui.available_width() + spacing) / (CARD_W + spacing)).floor() as usize).max(1);
+        let spacing = 12.0;
+        let width = (ui.available_width() - 10.0).max(1.0);
+        let cols = (((width + spacing) / (CARD_W + spacing)).floor() as usize).max(1);
         let rows = items.len().div_ceil(cols);
+        let card_width = ((width - (cols - 1) as f32 * spacing) / cols as f32).min(336.0);
+        let card_size = Vec2::new(card_width, card_width * (9.0 / 16.0) + 54.0);
         let selected = self.editor.as_ref().map(|e| e.path.clone());
         let mut clicked: Option<Entry> = None;
         let mut played: Option<PathBuf> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, CARD_H + spacing, rows, |ui, range| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, card_size.y, rows, |ui, range| {
             for row in range {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for e in items.iter().skip(row * cols).take(cols) {
-                        let resp = self.card(ui, e, selected.as_ref() == Some(&e.path));
+                        let resp = self.card(ui, e, selected.as_ref() == Some(&e.path), card_size);
                         let (command, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
                         let on_box =
                             resp.interact_pointer_pos().is_some_and(|p| tick_box(resp.rect).expand(4.0).contains(p));
@@ -770,7 +1032,6 @@ impl NimbleClipsApp {
                         }
                     }
                 });
-                ui.add_space(spacing);
             }
         });
         if let Some(p) = played {
@@ -782,22 +1043,23 @@ impl NimbleClipsApp {
         }
     }
 
-    fn card(&mut self, ui: &mut egui::Ui, e: &Entry, selected: bool) -> egui::Response {
+    fn card(&mut self, ui: &mut egui::Ui, e: &Entry, selected: bool, size: Vec2) -> egui::Response {
         if !self.thumbs.contains_key(&e.path) {
             self.thumbs.insert(e.path.clone(), Thumb::Loading);
             let _ = self.thumb_tx.send(e.path.clone());
         }
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let painter = ui.painter_at(rect);
         let hovered = resp.hovered();
         let fill = if hovered { theme::CARD_HOVER } else { theme::CARD };
         painter.rect_filled(rect, theme::RADIUS, fill);
-        let thumb_rect = egui::Rect::from_min_size(rect.min, Vec2::new(CARD_W, THUMB_H));
+        let thumb_size = Vec2::new(size.x, size.y - 54.0);
+        let thumb_rect = egui::Rect::from_min_size(rect.min, thumb_size);
         match self.thumbs.get(&e.path) {
             Some(Thumb::Ready(tex)) => {
                 // Letterbox to 16:9.
                 let size = tex.resolution_vec2();
-                let scale = (CARD_W / size.x).min(THUMB_H / size.y);
+                let scale = (thumb_size.x / size.x).min(thumb_size.y / size.y);
                 let r = egui::Rect::from_center_size(thumb_rect.center(), size * scale);
                 painter.rect_filled(thumb_rect, theme::RADIUS, Color32::BLACK);
                 painter.image(
@@ -918,9 +1180,7 @@ impl NimbleClipsApp {
         let chosen: Vec<&Entry> = items.iter().filter(|e| self.picked.contains(&e.path)).collect();
         let all_favorite = chosen.iter().all(|e| e.favorite);
         let size: u64 = chosen.iter().map(|e| e.size).sum();
-        let mut games: Vec<String> = self.entries.iter().map(|e| e.game.clone()).filter(|g| !g.is_empty()).collect();
-        games.sort_by_key(|g| g.to_lowercase());
-        games.dedup();
+        let games = &self.library_summary.games;
         let (mut favorite, mut delete, mut clear, mut merge) = (false, false, false, false);
         let mut set_game = None;
         ui.horizontal_wrapped(|ui| {
@@ -930,7 +1190,7 @@ impl NimbleClipsApp {
             }
             favorite = ui.button(if all_favorite { "Unfavorite" } else { "Favorite" }).clicked();
             egui::ComboBox::from_id_salt("bulk_game").selected_text("Move to game").width(150.0).show_ui(ui, |ui| {
-                for g in &games {
+                for (g, _) in games {
                     if ui.selectable_label(false, g).clicked() {
                         set_game = Some(g.clone());
                     }
@@ -1004,7 +1264,7 @@ impl NimbleClipsApp {
         self.rescan();
     }
 
-    fn editor_panel(&mut self, ui: &mut egui::Ui) {
+    fn editor_panel(&mut self, ui: &mut egui::Ui, can_split: bool) {
         let shared = self.shared.clone();
         let Some(ed) = self.editor.as_mut() else { return };
         let mut close = false;
@@ -1017,7 +1277,8 @@ impl NimbleClipsApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    let label = if can_split && !*expanded { "Close" } else { "Back to library" };
+                    if ui.add(MenuButton::new(label)).clicked() {
                         close = true;
                     }
                     // The title takes what is left of the row, shortened to fit.
@@ -1042,9 +1303,6 @@ impl NimbleClipsApp {
                     line.push(format!("{} audio tracks", i.audio_streams));
                 }
             }
-            ui.label(RichText::new(line.join(" · ")).weak());
-            ui.add_space(6.0);
-
             ui.label(RichText::new(line.join(" · ")).weak());
             ui.add_space(6.0);
 
@@ -1187,12 +1445,14 @@ impl NimbleClipsApp {
                 }
                 ui.horizontal(|ui| {
                     let label = if player.playing() { "Pause" } else { "Play" };
-                    if ui.add(theme::primary(ui, label).min_size(Vec2::new(76.0, 0.0))).clicked() {
+                    if ui.add(theme::primary(label).min_size(Vec2::new(76.0, 0.0))).clicked() {
                         toggle = true;
                     }
                     ui.label(format!("{} / {}", util::fmt_duration(at), util::fmt_duration(dur)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(if *expanded { "Shrink" } else { "Expand" }).clicked() {
+                        if can_split
+                            && ui.add(MenuButton::new(if *expanded { "Split view" } else { "Expand" })).clicked()
+                        {
                             *expanded = !*expanded;
                         }
                     });
@@ -1404,6 +1664,7 @@ impl NimbleClipsApp {
         let path = ed.path.clone();
         if close {
             self.editor = None;
+            self.expanded = false;
         } else if replaced {
             let ctx = ui.ctx().clone();
             if let Some(entry) = self.entries.iter().find(|e| e.path == path).cloned() {
@@ -1425,50 +1686,115 @@ impl NimbleClipsApp {
 
     // ------------------------------------------------------------ settings
 
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        let live = self.shared.config();
-        let dirty = live != self.cfg;
-        if dirty {
-            let frame = theme::bar().fill(theme::CARD);
-            egui::Panel::bottom("unsaved").frame(frame).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(YELLOW, "You have unsaved changes");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::primary(ui, "Apply changes")).clicked() {
-                            self.apply(&live);
-                        }
-                        if ui.button("Discard").clicked() {
-                            self.cfg = live.clone();
+    fn settings_navigation(&mut self, ui: &mut egui::Ui) {
+        if ui.available_width() >= 860.0 {
+            egui::Panel::left("pages")
+                .resizable(false)
+                .exact_size(SETTINGS_SIDEBAR_WIDTH)
+                .frame(theme::bar().inner_margin(egui::Margin::symmetric(12, 12)))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(RichText::new("Settings").size(18.0).strong().color(STRONG));
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for (page, name, _) in Page::ALL {
+                            if theme::nav_item(ui, self.page == page, name, None).clicked() {
+                                self.page = page;
+                            }
                         }
                     });
                 });
+        } else {
+            let frame = theme::bar().inner_margin(egui::Margin::symmetric(16, 6));
+            egui::Panel::top("pages").frame(frame).show(ui, |ui| {
+                let width = ui.available_width();
+                if width < 340.0 || ui.ctx().content_rect().height() < 420.0 {
+                    egui::ComboBox::from_id_salt("settings-page")
+                        .width(width.min(280.0))
+                        .selected_text(Page::ALL[self.page as usize].1)
+                        .show_ui(ui, |ui| {
+                            for (page, name, _) in Page::ALL {
+                                if theme::nav_item(ui, self.page == page, name, None).clicked() {
+                                    self.page = page;
+                                    ui.close();
+                                }
+                            }
+                        });
+                } else {
+                    let capacity = ((width + 6.0) / 114.0).floor() as usize;
+                    let rows = Page::ALL.len().div_ceil(capacity);
+                    let columns = Page::ALL.len().div_ceil(rows);
+                    let width = ((width - (columns - 1) as f32 * 6.0) / columns as f32).floor();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        for (page, name, _) in Page::ALL {
+                            if ui.add(MenuButton::new(name).width(width).selected(self.page == page)).clicked() {
+                                self.page = page;
+                            }
+                        }
+                    });
+                }
             });
         }
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        let live = self.shared.config();
+        if live != self.cfg {
+            let frame = theme::bar().fill(theme::CARD);
+            egui::Panel::bottom("unsaved").frame(frame).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme::primary("Apply changes")).clicked() {
+                        self.apply(&live);
+                    }
+                    if ui.add(MenuButton::new("Discard")).clicked() {
+                        self.cfg = live.clone();
+                        let [r, g, b] = live.accent_color;
+                        theme::set_theme(ui.ctx(), theme::Theme { accent: Color32::from_rgb(r, g, b) });
+                    }
+                    ui.colored_label(YELLOW, "You have unsaved changes");
+                });
+            });
+        }
+        self.settings_navigation(ui);
         let sys = self.sysinfo.lock().unwrap().clone();
-        let center = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(24, 16));
+        let short = ui.ctx().content_rect().height() < 290.0;
+        let margin = if short { egui::Margin::symmetric(16, 7) } else { egui::Margin::symmetric(24, 16) };
+        let center = egui::Frame::new().fill(theme::BG).inner_margin(margin);
         egui::CentralPanel::default().frame(center).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(self.page as u8).auto_shrink([false, false]).show(ui, |ui| {
-                // Very wide lines are hard to follow, so keep a readable column.
-                ui.set_max_width(ui.available_width().min(780.0));
-                if let Some((_, name, about)) = Page::ALL.iter().find(|p| p.0 == self.page) {
-                    ui.label(RichText::new(*name).size(24.0).strong().color(STRONG));
-                    ui.label(RichText::new(*about).color(MUTED));
-                }
-                ui.add_space(6.0);
-                match self.page {
-                    Page::General => self.settings_general(ui),
-                    Page::Recording => {
-                        self.settings_replay(ui);
-                        self.settings_capture(ui, sys.as_ref());
-                        self.settings_nvenc(ui, sys.as_ref());
-                    }
-                    Page::Audio => self.settings_audio(ui, sys.as_ref()),
-                    Page::Games => self.settings_games(ui, sys.as_ref()),
-                    Page::Hotkeys => self.settings_hotkeys(ui),
-                    Page::Storage => self.settings_storage(ui),
-                    Page::Check => self.settings_setup(ui, sys.as_ref()),
-                }
-                ui.add_space(30.0);
+                // Center a readable column when the window is wider than the controls need.
+                let width = ui.available_width();
+                let column = (width - 8.0).clamp(0.0, 810.0);
+                let inset = ((width - column) / 2.0).floor();
+                let (_, name, about) = Page::ALL[self.page as usize];
+                let spacing = ui.spacing().item_spacing.x;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(inset);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        ui.set_width(column);
+                        if !short {
+                            ui.label(RichText::new(name).size(26.0).strong().color(STRONG));
+                            ui.label(RichText::new(about).color(MUTED));
+                            theme::divider(ui);
+                        }
+                        match self.page {
+                            Page::General => self.settings_general(ui),
+                            Page::Recording => {
+                                self.settings_replay(ui);
+                                self.settings_capture(ui, sys.as_ref());
+                                self.settings_nvenc(ui, sys.as_ref());
+                            }
+                            Page::Audio => self.settings_audio(ui, sys.as_ref()),
+                            Page::Games => self.settings_games(ui, sys.as_ref()),
+                            Page::Hotkeys => self.settings_hotkeys(ui),
+                            Page::Storage => self.settings_storage(ui),
+                            Page::Check => self.settings_setup(ui, sys.as_ref()),
+                        }
+                        ui.add_space(20.0);
+                    });
+                });
             });
         });
         self.sound_trim_modal(ui);
@@ -1546,17 +1872,13 @@ impl NimbleClipsApp {
             theme::row(ui, "Accent colour", "The neon highlight colour used across the UI.", |ui| {
                 let mut color =
                     Color32::from_rgb(self.cfg.accent_color[0], self.cfg.accent_color[1], self.cfg.accent_color[2]);
-                let response = theme::color_wheel(ui, &mut color);
-                let changed = color
-                    != Color32::from_rgb(self.cfg.accent_color[0], self.cfg.accent_color[1], self.cfg.accent_color[2]);
-                if changed {
-                    self.cfg.accent_color = [color[0], color[1], color[2]];
-                    if let Some(ctx) = self.shared.ctx.lock().unwrap().clone() {
-                        theme::set_theme(&ctx, theme::Theme { accent: color });
-                    }
-                    if response.drag_stopped() {
-                        let _ = self.cfg.save();
-                    }
+                ui.vertical(|ui| {
+                    theme::color_wheel(ui, &mut color);
+                });
+                let rgb = [color[0], color[1], color[2]];
+                if rgb != self.cfg.accent_color {
+                    self.cfg.accent_color = rgb;
+                    theme::set_theme(ui.ctx(), theme::Theme { accent: color });
                 }
             });
         });
@@ -1966,7 +2288,7 @@ impl NimbleClipsApp {
                     if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
-                    apply = ui.add(theme::primary(ui, "Trim & use")).clicked();
+                    apply = ui.add(theme::primary("Trim & use")).clicked();
                 });
             });
 
@@ -2165,7 +2487,8 @@ impl NimbleClipsApp {
             theme::row(ui, "Speed / quality", "Used when recording with NVENC", |ui| {
                 egui::ComboBox::from_id_salt("nvenc_preset")
                     .selected_text(c.nvenc_preset.label())
-                    .width(300.0)
+                    .width(ui.available_width().min(300.0))
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for p in NvencPreset::ALL {
                             ui.selectable_value(&mut c.nvenc_preset, p, p.label());
@@ -2176,7 +2499,8 @@ impl NimbleClipsApp {
             theme::row(ui, "Multi-pass", "More passes use more of the GPU", |ui| {
                 egui::ComboBox::from_id_salt("nvenc_multipass")
                     .selected_text(c.nvenc_multipass.label())
-                    .width(300.0)
+                    .width(ui.available_width().min(300.0))
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for m in NvencMultipass::ALL {
                             ui.selectable_value(&mut c.nvenc_multipass, m, m.label());
@@ -2680,21 +3004,30 @@ impl NimbleClipsApp {
     fn log_tab(&mut self, ui: &mut egui::Ui) {
         let app_log: Vec<String> = self.shared.log.lock().unwrap().iter().cloned().collect();
         let backend = self.shared.backend_log.lock().unwrap().clone();
+        ui.label(RichText::new("Activity log").size(23.0).strong().color(STRONG));
+        theme::divider(ui);
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            ui.label(RichText::new("NimbleClips").strong());
-            for l in &app_log {
-                ui.label(RichText::new(l).monospace().small());
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Capture process output").strong());
-            ui.label(RichText::new(if backend.is_empty() { "(nothing yet)" } else { &backend }).monospace().small());
+            theme::section(ui, "NimbleClips", |ui| {
+                for line in &app_log {
+                    ui.label(RichText::new(line).monospace().small());
+                }
+            });
+            theme::section(ui, "Capture process output", |ui| {
+                let text = if backend.is_empty() { "No capture output yet." } else { &backend };
+                ui.label(RichText::new(text).monospace().small());
+            });
         });
     }
 }
 
+fn editor_room(width: f32) -> f32 {
+    let sidebar = if width >= LIBRARY_SIDEBAR_BREAKPOINT { LIBRARY_SIDEBAR_WIDTH } else { 0.0 };
+    width - sidebar - CARD_W - 48.0
+}
+
 /// The tick box in the corner of a card's picture.
 fn tick_box(card: egui::Rect) -> egui::Rect {
-    egui::Rect::from_min_size(card.min + Vec2::new(8.0, THUMB_H - 28.0), Vec2::splat(20.0))
+    egui::Rect::from_min_size(card.min + Vec2::new(8.0, card.height() - 54.0 - 28.0), Vec2::splat(20.0))
 }
 
 fn capture_settings_changed(a: &Config, b: &Config) -> bool {
@@ -2737,11 +3070,14 @@ fn choice_combo(ui: &mut egui::Ui, id: &str, value: &mut String, choices: Option
         .find(|c| &c.id == value)
         .map(|c| c.label.clone())
         .unwrap_or_else(|| if value.is_empty() { "Default".into() } else { format!("{value} (not detected)") });
-    egui::ComboBox::from_id_salt(id).selected_text(truncate(&current, 40)).width(300.0).show_ui(ui, |ui| {
-        for c in choices {
-            ui.selectable_value(value, c.id.clone(), &c.label);
-        }
-    });
+    egui::ComboBox::from_id_salt(id).selected_text(current).width(ui.available_width().min(300.0)).truncate().show_ui(
+        ui,
+        |ui| {
+            for c in choices {
+                ui.selectable_value(value, c.id.clone(), &c.label);
+            }
+        },
+    );
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -2823,7 +3159,12 @@ impl eframe::App for NimbleClipsApp {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
-        egui::Panel::top("top").frame(theme::bar()).show(ui, |ui| self.top_bar(ui));
+        let top = if ctx.content_rect().height() < 290.0 {
+            theme::bar().inner_margin(egui::Margin::symmetric(10, 6))
+        } else {
+            theme::bar()
+        };
+        egui::Panel::top("top").frame(top).show(ui, |ui| self.top_bar(ui, &status));
         let setup_needed =
             self.sysinfo.lock().unwrap().as_ref().is_some_and(|s| s.checks.iter().any(|c| c.level == Level::Missing));
         let no_hotkeys = self.hotkeys.borrow().mode() == Mode::Unavailable;
@@ -2835,9 +3176,9 @@ impl eframe::App for NimbleClipsApp {
             };
             let frame = theme::banner(color);
             egui::Panel::top("setup").frame(frame).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(color, text);
-                    if ui.button("Show how to fix it").clicked() {
+                    if ui.add(MenuButton::new("Show how to fix it")).clicked() {
                         self.tab = Tab::Settings;
                         self.page = page;
                     }
@@ -2855,96 +3196,9 @@ impl eframe::App for NimbleClipsApp {
             player.pause();
         }
         self.notice_banners(ui);
-        let side = theme::bar().inner_margin(egui::Margin::symmetric(12, 12));
         match self.tab {
-            Tab::Library => {
-                let collapsed = self.library_sidebar_collapsed;
-                let side_width = if collapsed { 44.0 } else { 204.0 };
-                egui::Panel::left("filters")
-                    .resizable(false)
-                    .exact_size(side_width)
-                    .frame(side)
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            if collapsed {
-                                if ui.button(">").clicked() {
-                                    self.library_sidebar_collapsed = false;
-                                }
-                            } else {
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        if ui.button("<").clicked() {
-                                            self.library_sidebar_collapsed = true;
-                                        }
-                                        self.library_sidebar(ui);
-                                    },
-                                );
-                            }
-                        });
-                    });
-                let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
-                let room = ui.available_width() - CARD_W - 48.0;
-                if self.editor.is_some() && !self.expanded && room >= EDITOR_MIN {
-                    egui::Panel::right("editor")
-                        .resizable(true)
-                        .default_size(400.0_f32.min(room))
-                        .size_range(EDITOR_MIN..=room)
-                        .frame(side)
-                        .show(ui, |ui| {
-                            // A panel grows to fit its contents, and the editor sizes itself from
-                            // the panel. Drawing into a child keeps that from feeding back.
-                            let area = ui.available_rect_before_wrap();
-                            ui.allocate_rect(area, egui::Sense::hover());
-                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-                            child.set_clip_rect(area.expand(4.0).intersect(ui.clip_rect()));
-                            self.editor_panel(&mut child);
-                        });
-                }
-                egui::CentralPanel::default().frame(center).show(ui, |ui| {
-                    // Too narrow for both: the clip takes over until it is closed.
-                    if self.editor.is_some() && (self.expanded || room < EDITOR_MIN) {
-                        self.editor_panel(ui);
-                    } else {
-                        self.library_grid(ui);
-                    }
-                });
-            }
-            Tab::Settings => {
-                let collapsed = self.settings_sidebar_collapsed;
-                let side_width = if collapsed { 44.0 } else { 204.0 };
-                egui::Panel::left("pages")
-                    .resizable(false)
-                    .exact_size(side_width)
-                    .frame(side)
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            if collapsed {
-                                if ui.button(">").clicked() {
-                                    self.settings_sidebar_collapsed = false;
-                                }
-                            } else {
-                                ui.with_layout(
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        if ui.button("<").clicked() {
-                                            self.settings_sidebar_collapsed = true;
-                                        }
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        for (page, name, _) in Page::ALL {
-                                            if theme::nav_item(ui, self.page == page, name, None)
-                                                .clicked()
-                                            {
-                                                self.page = page;
-                                            }
-                                        }
-                                    },
-                                );
-                            }
-                        });
-                    });
-                self.settings(ui);
-            }
+            Tab::Library => self.library_view(ui),
+            Tab::Settings => self.settings(ui),
             Tab::Log => {
                 let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
                 egui::CentralPanel::default().frame(center).show(ui, |ui| self.log_tab(ui));

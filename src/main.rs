@@ -123,7 +123,7 @@ fn main() {
                     .with_app_id("io.github.nimblebrisk.nimbleclips")
                     .with_icon(icon.clone())
                     .with_inner_size([1180.0, 760.0])
-                    .with_min_inner_size([820.0, 520.0]),
+                    .with_min_inner_size([640.0, 480.0]),
                 ..Default::default()
             };
             let (win_shared, win_tx, win_hotkeys, win_tray) =
