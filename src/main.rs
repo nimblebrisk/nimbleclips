@@ -15,6 +15,7 @@ mod ipc;
 #[cfg(target_os = "linux")]
 mod keybinds;
 mod library;
+mod player;
 #[cfg(target_os = "linux")]
 mod portal;
 mod recorder;

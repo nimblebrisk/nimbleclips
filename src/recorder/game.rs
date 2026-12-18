@@ -154,7 +154,7 @@ impl Recorder for GameRec {
             if let Some(mut old) = self.rec.take() {
                 old.shutdown();
             }
-            self.rec = Some(FfmpegRec::start(&self.cfg, &self.staging, Some(&t))?);
+            self.rec = Some(FfmpegRec::start(&self.cfg.for_game(&t.name), &self.staging, Some(&t))?);
             eprintln!("capturing {} after {:?}", t.name, started.elapsed());
             self.said.push(format!("Recording {}", t.name));
             self.target = Some(t);

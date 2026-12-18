@@ -158,6 +158,7 @@ pub struct MediaInfo {
     pub audio_streams: usize,
     pub width: u32,
     pub height: u32,
+    pub fps: f64,
 }
 
 /// Read duration, size and audio track count from `ffmpeg -i` (no ffprobe needed).
@@ -187,6 +188,9 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
                         info.height = h;
                         break;
                     }
+                }
+                if let Some(rate) = line.split(',').find_map(|p| p.trim().strip_suffix(" fps")) {
+                    info.fps = rate.trim().parse().unwrap_or(0.0);
                 }
             }
         }

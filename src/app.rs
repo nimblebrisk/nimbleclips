@@ -2,13 +2,14 @@
 //! settings, and a log.
 
 use crate::config::{
-    Action, AudioCodec, Backend, Bind, Config, Container, NvencMultipass, NvencPreset, QualityPreset, RateControl,
-    Resolution, WindowsCapture, fmt_secs,
+    Action, AudioCodec, Backend, Bind, Config, Container, GameProfile, NvencMultipass, NvencPreset, QualityPreset,
+    RateControl, Resolution, WindowsCapture, fmt_secs,
 };
 use crate::diag::Level;
 use crate::engine::{Cmd, Event, Shared, Status};
 use crate::hotkey::{Hotkey, Hotkeys, Mode};
 use crate::library::{self, Entry, MediaKind};
+use crate::player::Player;
 use crate::recorder::{self, Choice, SysInfo};
 use crate::theme::{self, ACCENT, GREEN, MUTED, RED, STRONG, YELLOW};
 use crate::tray::Tray;
@@ -45,16 +46,18 @@ enum Page {
     General,
     Recording,
     Audio,
+    Games,
     Hotkeys,
     Storage,
     Check,
 }
 
 impl Page {
-    const ALL: [(Page, &str, &str); 6] = [
+    const ALL: [(Page, &str, &str); 7] = [
         (Page::General, "General", "How NimbleClips looks and behaves"),
         (Page::Recording, "Recording", "Clip length, picture quality and what gets captured"),
         (Page::Audio, "Audio", "What you hear in your clips"),
+        (Page::Games, "Games", "Settings that change with the game"),
         (Page::Hotkeys, "Hotkeys", "Keys that work while you play"),
         (Page::Storage, "Storage", "Where clips go and how much room they may use"),
         (Page::Check, "System check", "Whether everything needed for recording is installed"),
@@ -80,6 +83,8 @@ type ImageSlot = Arc<Mutex<Vec<(PathBuf, Option<ColorImage>, Option<f64>)>>>;
 
 struct Editor {
     path: PathBuf,
+    /// To notice when the file has been replaced.
+    bytes: u64,
     kind: MediaKind,
     info: Option<MediaInfo>,
     start: f64,
@@ -94,6 +99,17 @@ struct Editor {
     full_image: Option<TextureHandle>,
     /// Frame time we want to show, and when it was requested (debounce).
     wanted: Option<(f64, Instant)>,
+    /// None for screenshots and unreadable files.
+    player: Option<Player>,
+    /// The picture the player is showing.
+    frame: Option<TextureHandle>,
+    /// A position to show once the previous one has arrived.
+    scrub: Option<f64>,
+    /// Carry on playing after the position slider is let go.
+    resume: bool,
+    /// A volume changed while playing; restart once the slider is released.
+    volume_changed: bool,
+    track_names: Vec<String>,
 }
 
 pub struct NimbleClipsApp {
@@ -123,6 +139,7 @@ pub struct NimbleClipsApp {
     capture_bind: Option<usize>,
     /// Text box for adding an app that isn't playing anything right now.
     new_app: String,
+    new_game: String,
     #[cfg(target_os = "linux")]
     access_busy: Arc<AtomicBool>,
     /// (was it a grant, outcome) of the last keyboard-access change.
@@ -130,6 +147,8 @@ pub struct NimbleClipsApp {
     access_result: Arc<Mutex<Option<(bool, Result<(), String>)>>>,
     toasts: Vec<(String, bool, Instant)>,
     update_requested: bool,
+    /// The clip view fills the window instead of sharing it with the grid.
+    expanded: bool,
     first_frame: bool,
     start_minimized: bool,
 }
@@ -183,12 +202,14 @@ impl NimbleClipsApp {
             sysinfo: Default::default(),
             capture_bind: None,
             new_app: String::new(),
+            new_game: String::new(),
             #[cfg(target_os = "linux")]
             access_busy: Default::default(),
             #[cfg(target_os = "linux")]
             access_result: Default::default(),
             toasts: Vec::new(),
             update_requested: false,
+            expanded: false,
             first_frame: true,
         };
         app.refresh_sysinfo();
@@ -387,7 +408,28 @@ impl NimbleClipsApp {
             None
         };
         let dur = info.as_ref().map(|i| i.duration).unwrap_or(0.0);
+        let tracks = info.as_ref().map_or(0, |i| i.audio_streams);
+        // Names noted when it was saved, unless the file has since been mixed down.
+        let noted = self.shared.library.lock().unwrap().get(&e.path).tracks;
+        let track_names = if noted.len() == tracks {
+            noted
+        } else if tracks == 1 {
+            vec!["Sound".into()]
+        } else {
+            (1..=tracks).map(|n| format!("Track {n}")).collect()
+        };
+        let player = info
+            .as_ref()
+            .filter(|i| i.duration > 0.0)
+            .map(|i| Player::new(&e.path, i.duration, i.width, i.height, i.fps, i.audio_streams));
         self.editor = Some(Editor {
+            bytes: std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0),
+            player,
+            frame: None,
+            scrub: None,
+            resume: false,
+            volume_changed: false,
+            track_names,
             path: e.path.clone(),
             kind: e.kind,
             start: 0.0,
@@ -756,8 +798,10 @@ impl NimbleClipsApp {
         let Some(ed) = self.editor.as_mut() else { return };
         let mut close = false;
         let mut rescan = false;
+        let mut replaced = false;
         let mut copied: Option<anyhow::Result<()>> = None;
         let mut preview_req: Option<f64> = None;
+        let expanded = &mut self.expanded;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -774,6 +818,8 @@ impl NimbleClipsApp {
             });
             let meta = shared.library.lock().unwrap().get(&ed.path);
             let size = std::fs::metadata(&ed.path).map(|m| m.len()).unwrap_or(0);
+            // Trimming the original rewrites it: what we know about it is out of date.
+            replaced = size != 0 && size != ed.bytes;
             let mut line = vec![ed.kind.noun().to_string(), util::human_size(size)];
             if let Some(g) = &meta.game {
                 line.insert(0, g.clone());
@@ -789,17 +835,100 @@ impl NimbleClipsApp {
             ui.add_space(6.0);
 
             let width = ui.available_width();
-            let tex = ed.full_image.as_ref().or(ed.preview.as_ref());
-            if let Some(t) = tex {
-                let s = t.resolution_vec2();
-                ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::new(width, width * s.y / s.x)).corner_radius(6.0));
-            } else {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(width, width * 9.0 / 16.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 6.0, Color32::BLACK);
+            if let Some(player) = ed.player.as_mut() {
+                if let Some(rgba) = player.update() {
+                    let (w, h) = player.size();
+                    let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
+                    match ed.frame.as_mut() {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => ed.frame = Some(ui.ctx().load_texture("playing", img, egui::TextureOptions::LINEAR)),
+                    }
+                }
+                if let Some(t) = ed.scrub
+                    && !player.busy()
+                {
+                    ed.scrub = None;
+                    if let Err(e) = player.seek(t) {
+                        shared.error(format!("{e:#}"));
+                    }
+                }
+                if player.busy() || ed.scrub.is_some() {
+                    ui.ctx().request_repaint();
+                }
             }
-            ui.add_space(6.0);
+            // Space plays and pauses, unless something is being typed into.
+            let mut toggle = ed.player.is_some()
+                && ui.ctx().memory(|m| m.focused().is_none())
+                && ui.input(|i| i.key_pressed(egui::Key::Space));
+            let tex = ed.frame.as_ref().or(ed.full_image.as_ref()).or(ed.preview.as_ref());
+            // Never so tall that the controls are pushed out of sight.
+            let tallest = (ui.ctx().content_rect().height() * 0.55).max(160.0);
+            let aspect = tex.map_or(9.0 / 16.0, |t| t.resolution_vec2().y / t.resolution_vec2().x);
+            let size = Vec2::new(width.min(tallest / aspect), (width * aspect).min(tallest));
+            ui.vertical_centered(|ui| {
+                let response = if let Some(t) = tex {
+                    let image = egui::Image::new(t).fit_to_exact_size(size).corner_radius(6.0);
+                    ui.add(image.sense(egui::Sense::click()))
+                } else {
+                    let (r, response) = ui.allocate_exact_size(size, egui::Sense::click());
+                    ui.painter().rect_filled(r, 6.0, Color32::BLACK);
+                    response
+                };
+                if ed.player.is_some() && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    toggle = true;
+                }
+            });
+            if let Some(player) = ed.player.as_mut() {
+                let dur = player.duration;
+                let mut at = ed.scrub.unwrap_or_else(|| player.position());
+                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
+                let bar = ui.add(egui::Slider::new(&mut at, 0.0..=dur).show_value(false));
+                if bar.changed() {
+                    if player.playing() {
+                        player.pause();
+                        ed.resume = true;
+                    }
+                    ed.scrub = Some(at);
+                }
+                if ed.resume && !bar.dragged() && !bar.is_pointer_button_down_on() {
+                    ed.resume = false;
+                    ed.scrub = None;
+                    if let Err(e) = player.play(at, dur) {
+                        shared.error(format!("{e:#}"));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let label = if player.playing() { "Pause" } else { "Play" };
+                    if ui.add(theme::primary(label).min_size(Vec2::new(76.0, 0.0))).clicked() {
+                        toggle = true;
+                    }
+                    ui.label(format!("{} / {}", util::fmt_duration(at), util::fmt_duration(dur)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(if *expanded { "Shrink" } else { "Expand" }).clicked() {
+                            *expanded = !*expanded;
+                        }
+                    });
+                });
+                if toggle {
+                    if player.playing() {
+                        player.pause();
+                    } else {
+                        // Play what is selected for trimming.
+                        let at = player.position();
+                        let from = if at < ed.start - 0.05 || at >= ed.end - 0.1 { ed.start } else { at };
+                        ed.scrub = None;
+                        if let Err(e) = player.play(from, ed.end) {
+                            shared.error(format!("{e:#}"));
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                if let Some(e) = &player.sound_error {
+                    ui.colored_label(YELLOW, format!("No sound: {e}"));
+                }
+            }
             ui.horizontal_wrapped(|ui| {
-                if ui.add(theme::primary("Play")).clicked() {
+                if ui.button("Open").on_hover_text("Open in your video player").clicked() {
                     util::open_path(&ed.path);
                 }
                 if ui.button("Show in folder").clicked() {
@@ -816,6 +945,36 @@ impl NimbleClipsApp {
             });
 
             if let Some(info) = ed.info.clone().filter(|i| i.duration > 0.0) {
+                if let Some(player) = ed.player.as_mut().filter(|p| !p.volumes.is_empty()) {
+                    ui.separator();
+                    ui.label(RichText::new("Volume").strong());
+                    let mut held = false;
+                    for (volume, name) in player.volumes.iter_mut().zip(&ed.track_names) {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([110.0, 20.0], egui::Label::new(name).truncate());
+                            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
+                            let mut percent = (*volume * 100.0).round();
+                            let slider =
+                                ui.add(egui::Slider::new(&mut percent, 0.0..=200.0).fixed_decimals(0).suffix("%"));
+                            if slider.changed() {
+                                *volume = percent / 100.0;
+                                ed.volume_changed = true;
+                            }
+                            held |= slider.dragged() || slider.is_pointer_button_down_on();
+                        });
+                    }
+                    ui.label(RichText::new("Applies to playback, saving and compressing.").small().color(MUTED));
+                    if ed.volume_changed && !held {
+                        ed.volume_changed = false;
+                        if player.playing() {
+                            let at = player.position();
+                            if let Err(e) = player.play(at, ed.end) {
+                                shared.error(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+
                 ui.separator();
                 ui.label(RichText::new("Trim").strong());
                 let dur = info.duration;
@@ -841,24 +1000,35 @@ impl NimbleClipsApp {
                         ed.start = (ed.end - 0.5).max(0.0);
                     }
                 }
-                if s_changed {
-                    ed.wanted = Some((ed.start, Instant::now()));
-                }
-                if e_changed {
-                    ed.wanted = Some((ed.end, Instant::now()));
+                if (s_changed || e_changed)
+                    && let Some(player) = ed.player.as_mut()
+                {
+                    player.pause();
+                    ed.scrub = Some(if s_changed { ed.start } else { ed.end });
+                    ui.ctx().request_repaint();
                 }
                 ui.label(RichText::new(format!("Selection: {}", util::fmt_duration(ed.end - ed.start))).weak());
                 ui.checkbox(&mut ed.precise, "Frame-accurate (re-encodes, slower)")
                     .on_hover_text("Off: cuts instantly at the nearest keyframe (up to ~2 s early).");
+                // Only hand volumes on when one of them was moved.
+                let levels = ed.player.as_ref().map(|p| p.volumes.clone()).unwrap_or_default();
+                let adjusted = levels.iter().any(|v| (v - 1.0).abs() > 0.005);
+                let changed_levels = if adjusted { levels.clone() } else { Vec::new() };
                 ui.horizontal_wrapped(|ui| {
-                    let trimmed = ed.start > 0.05 || ed.end < dur - 0.05;
+                    let trimmed = ed.start > 0.05 || ed.end < dur - 0.05 || adjusted;
                     if ui.add_enabled(trimmed, egui::Button::new("Save as new clip")).clicked() {
-                        library::spawn_trim(shared.clone(), ed.path.clone(), ed.start, ed.end, ed.precise, false);
+                        let (path, levels) = (ed.path.clone(), changed_levels.clone());
+                        library::spawn_trim(shared.clone(), path, ed.start, ed.end, ed.precise, false, levels);
                     }
                     let label = if ed.confirm_replace { "Click again to overwrite" } else { "Trim original" };
                     if ui.add_enabled(trimmed, egui::Button::new(label)).clicked() {
                         if ed.confirm_replace {
-                            library::spawn_trim(shared.clone(), ed.path.clone(), ed.start, ed.end, ed.precise, true);
+                            // The file is about to be replaced; let go of it first.
+                            if let Some(player) = ed.player.as_mut() {
+                                player.pause();
+                            }
+                            let (path, levels) = (ed.path.clone(), changed_levels.clone());
+                            library::spawn_trim(shared.clone(), path, ed.start, ed.end, ed.precise, true, levels);
                             ed.confirm_replace = false;
                         } else {
                             ed.confirm_replace = true;
@@ -883,7 +1053,13 @@ impl NimbleClipsApp {
                     );
                     if ui.button("Compress").on_hover_text("Re-encodes to H.264 under the size limit.").clicked() {
                         let keep = ed.keep_tracks && info.audio_streams > 1;
-                        library::spawn_compress(shared.clone(), ed.path.clone(), ed.target_mb, keep);
+                        library::spawn_compress(
+                            shared.clone(),
+                            ed.path.clone(),
+                            ed.target_mb,
+                            keep,
+                            changed_levels.clone(),
+                        );
                     }
                 });
             }
@@ -896,8 +1072,14 @@ impl NimbleClipsApp {
                     let clicked = ui.button("Rename").clicked();
                     ui.add(egui::TextEdit::singleline(&mut ed.rename).desired_width(f32::INFINITY));
                     if clicked {
+                        if let Some(player) = ed.player.as_mut() {
+                            player.pause();
+                        }
                         match library::rename(&shared, &ed.path, &ed.rename) {
                             Ok(p) => {
+                                if let Some(player) = ed.player.as_mut() {
+                                    player.set_path(&p);
+                                }
                                 ed.path = p;
                                 rescan = true;
                             }
@@ -910,6 +1092,8 @@ impl NimbleClipsApp {
             let label = if ed.confirm_delete { "Click again to delete permanently" } else { "Delete" };
             if ui.add(egui::Button::new(RichText::new(label).color(RED))).clicked() {
                 if ed.confirm_delete {
+                    // Windows can't delete a file that is still open.
+                    ed.player = None;
                     match library::delete(&shared, &ed.path) {
                         Ok(()) => close = true,
                         Err(e) => shared.error(format!("{e:#}")),
@@ -930,6 +1114,11 @@ impl NimbleClipsApp {
         let path = ed.path.clone();
         if close {
             self.editor = None;
+        } else if replaced {
+            let ctx = ui.ctx().clone();
+            if let Some(entry) = self.entries.iter().find(|e| e.path == path).cloned() {
+                self.open_editor(&ctx, &entry);
+            }
         }
         if rescan {
             self.rescan();
@@ -984,6 +1173,7 @@ impl NimbleClipsApp {
                         self.settings_nvenc(ui, sys.as_ref());
                     }
                     Page::Audio => self.settings_audio(ui, sys.as_ref()),
+                    Page::Games => self.settings_games(ui, sys.as_ref()),
                     Page::Hotkeys => self.settings_hotkeys(ui),
                     Page::Storage => self.settings_storage(ui),
                     Page::Check => self.settings_setup(ui, sys.as_ref()),
@@ -1597,6 +1787,110 @@ impl NimbleClipsApp {
         }
     }
 
+    fn settings_games(&mut self, ui: &mut egui::Ui, sys: Option<&SysInfo>) {
+        // Names we have seen: from saved clips, and (on Windows) what is open now.
+        let mut known: Vec<String> = self.entries.iter().map(|e| e.game.clone()).filter(|g| !g.is_empty()).collect();
+        if let Some(sys) = sys {
+            known.extend(sys.captures.iter().filter_map(|c| {
+                c.id.strip_prefix(crate::recorder::game::APP).map(|exe| exe.trim_end_matches(".exe").to_string())
+            }));
+        }
+        known.sort_by_key(|n| n.to_lowercase());
+        known.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        known.retain(|n| self.cfg.profile(n).is_none() && n != "Desktop" && n != "Recording");
+
+        let note = if cfg!(windows) {
+            "Frame rate, quality and resolution apply when Recording > Capture is set to record only the game."
+        } else {
+            "A game's clip length is used when its window is in front as you save."
+        };
+        ui.label(RichText::new(note).color(MUTED));
+        let usual = self.cfg.clip_seconds;
+        let mut remove = None;
+        for (i, game) in self.cfg.games.iter_mut().enumerate() {
+            theme::section(ui, &game.name.clone(), |ui| {
+                ui.push_id(i, |ui| {
+                    theme::row(ui, "Clip length", "Hotkeys with their own length keep it", |ui| {
+                        let text = |s: u32| if s == 0 { format!("Usual ({})", fmt_secs(usual)) } else { fmt_secs(s) };
+                        egui::ComboBox::from_id_salt("len").selected_text(text(game.clip_seconds)).show_ui(ui, |ui| {
+                            for s in [0, 15, 30, 60, 120, 180, 300, 600] {
+                                ui.selectable_value(&mut game.clip_seconds, s, text(s));
+                            }
+                        });
+                    });
+                    if cfg!(windows) {
+                        theme::divider(ui);
+                        theme::row(ui, "Frame rate", "", |ui| {
+                            let text = |f: u32| if f == 0 { "Usual".to_string() } else { format!("{f} fps") };
+                            egui::ComboBox::from_id_salt("fps").selected_text(text(game.fps)).show_ui(ui, |ui| {
+                                for f in [0, 30, 60, 120, 144] {
+                                    ui.selectable_value(&mut game.fps, f, text(f));
+                                }
+                            });
+                        });
+                        theme::divider(ui);
+                        theme::row(ui, "Quality", "", |ui| {
+                            let selected = game.quality.map_or("Usual", |q| q.label());
+                            egui::ComboBox::from_id_salt("quality").selected_text(selected).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut game.quality, None, "Usual");
+                                for q in QualityPreset::ALL {
+                                    ui.selectable_value(&mut game.quality, Some(q), q.label());
+                                }
+                            });
+                        });
+                        theme::divider(ui);
+                        theme::row(ui, "Resolution", "", |ui| {
+                            let selected = game.resolution.map_or("Usual", |r| r.label());
+                            egui::ComboBox::from_id_salt("res").selected_text(selected).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut game.resolution, None, "Usual");
+                                for r in Resolution::ALL {
+                                    ui.selectable_value(&mut game.resolution, Some(r), r.label());
+                                }
+                            });
+                        });
+                    }
+                    theme::divider(ui);
+                    if ui.button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.cfg.games.remove(i);
+        }
+        let mut add = None;
+        theme::section(ui, "Add a game", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if !known.is_empty() {
+                    egui::ComboBox::from_id_salt("known_game")
+                        .selected_text("Pick from your clips")
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for name in &known {
+                                if ui.selectable_label(false, name).clicked() {
+                                    add = Some(name.clone());
+                                }
+                            }
+                        });
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_game).hint_text("Or type its name").desired_width(180.0),
+                );
+                let typed = self.new_game.trim();
+                if ui.add_enabled(!typed.is_empty(), egui::Button::new("Add")).clicked() {
+                    add = Some(typed.to_string());
+                    self.new_game.clear();
+                }
+            });
+        });
+        if let Some(name) = add
+            && self.cfg.profile(&name).is_none()
+        {
+            self.cfg.games.push(GameProfile { name, ..Default::default() });
+        }
+    }
+
     fn settings_storage(&mut self, ui: &mut egui::Ui) {
         let c = &mut self.cfg;
         theme::section(ui, "Clips folder", |ui| {
@@ -1737,6 +2031,9 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         c.check_updates = false;
         c.update_prereleases = false;
         c.low_disk_gb = 0.0;
+        // Clip lengths matter only through the buffer length.
+        c.games.iter_mut().for_each(|g| g.clip_seconds = 0);
+        c.games.retain(|g| g.fps != 0 || g.quality.is_some() || g.resolution.is_some());
         // Hotkeys matter only through the buffer length.
         c.hotkeys.clear();
         c
@@ -1865,6 +2162,12 @@ impl eframe::App for NimbleClipsApp {
             // The settings page must be using the live switch, not unsaved edits.
             crate::update::check_in_background(&self.shared);
         }
+        if self.tab != Tab::Library
+            && let Some(player) = self.editor.as_mut().and_then(|e| e.player.as_mut())
+            && player.playing()
+        {
+            player.pause();
+        }
         self.notice_banners(ui);
         let side = theme::bar().inner_margin(egui::Margin::symmetric(12, 12));
         match self.tab {
@@ -1876,7 +2179,7 @@ impl eframe::App for NimbleClipsApp {
                     .show(ui, |ui| self.library_sidebar(ui));
                 let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
                 let room = ui.available_width() - CARD_W - 48.0;
-                if self.editor.is_some() && room >= EDITOR_MIN {
+                if self.editor.is_some() && !self.expanded && room >= EDITOR_MIN {
                     egui::Panel::right("editor")
                         .resizable(true)
                         .default_size(400.0_f32.min(room))
@@ -1894,7 +2197,7 @@ impl eframe::App for NimbleClipsApp {
                 }
                 egui::CentralPanel::default().frame(center).show(ui, |ui| {
                     // Too narrow for both: the clip takes over until it is closed.
-                    if self.editor.is_some() && room < EDITOR_MIN {
+                    if self.editor.is_some() && (self.expanded || room < EDITOR_MIN) {
                         self.editor_panel(ui);
                     } else {
                         self.library_grid(ui);

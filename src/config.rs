@@ -286,6 +286,8 @@ pub struct Config {
     pub update_prereleases: bool,
     /// Warn when the drive holding clips has less than this many GB free; 0 = never.
     pub low_disk_gb: f32,
+    /// Settings that differ for particular games.
+    pub games: Vec<GameProfile>,
 }
 
 impl Default for Config {
@@ -340,11 +342,49 @@ impl Default for Config {
             check_updates: true,
             update_prereleases: false,
             low_disk_gb: 5.0,
+            games: Vec::new(),
         }
     }
 }
 
+/// What one game does differently. 0 and None mean "same as everything else".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameProfile {
+    /// As the library shows it; capitals don't matter.
+    pub name: String,
+    pub clip_seconds: u32,
+    pub fps: u32,
+    pub quality: Option<QualityPreset>,
+    pub resolution: Option<Resolution>,
+}
+
 impl Config {
+    pub fn profile(&self, game: &str) -> Option<&GameProfile> {
+        self.games.iter().find(|g| g.name.eq_ignore_ascii_case(game.trim()))
+    }
+
+    /// How long a clip of `game` is when a hotkey doesn't say.
+    pub fn clip_seconds_for(&self, game: &str) -> u32 {
+        match self.profile(game) {
+            Some(p) if p.clip_seconds > 0 => p.clip_seconds,
+            _ => self.clip_seconds,
+        }
+    }
+
+    /// The picture settings to record `game` with.
+    pub fn for_game(&self, game: &str) -> Config {
+        let mut cfg = self.clone();
+        if let Some(p) = self.profile(game) {
+            if p.fps > 0 {
+                cfg.fps = p.fps;
+            }
+            cfg.quality = p.quality.unwrap_or(cfg.quality);
+            cfg.resolution = p.resolution.unwrap_or(cfg.resolution);
+        }
+        cfg
+    }
+
     pub fn path() -> PathBuf {
         crate::util::config_dir().join("config.toml")
     }
@@ -377,9 +417,31 @@ impl Config {
                 Action::SaveClip { seconds } if seconds > 0 => Some(seconds),
                 _ => None,
             })
+            .chain(self.games.iter().map(|g| g.clip_seconds).filter(|s| *s > 0))
             .max()
             .unwrap_or(0);
         // +2 s: a clip can start up to one keyframe interval before the requested length.
         longest.max(self.clip_seconds).clamp(5, 3600) + 2
+    }
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+
+    #[test]
+    fn games_override_only_what_they_set() {
+        let mut cfg = Config::default();
+        cfg.games.push(GameProfile { name: "GeometryDash".into(), clip_seconds: 120, fps: 120, ..Default::default() });
+        assert_eq!(cfg.clip_seconds_for("geometrydash"), 120);
+        assert_eq!(cfg.clip_seconds_for("Minecraft"), cfg.clip_seconds);
+        let gd = cfg.for_game("GeometryDash");
+        assert_eq!((gd.fps, gd.quality, gd.resolution), (120, cfg.quality, cfg.resolution));
+        assert_eq!(cfg.for_game("Minecraft"), cfg);
+        // The buffer must be long enough for the longest of them.
+        assert_eq!(cfg.buffer_seconds(), 122);
+        // And it survives being written to the settings file.
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
     }
 }

@@ -369,10 +369,11 @@ impl Engine {
 
     fn save_clip(&mut self, secs: u32) {
         let cfg = self.shared.config();
-        let secs = if secs == 0 { cfg.clip_seconds } else { secs };
         let staging = Self::staging(&cfg);
         let Some(rec) = self.require() else { return };
         let game = rec.game().unwrap_or_else(appinfo::focused_app);
+        // A hotkey with its own length wins; otherwise the game's, then the usual one.
+        let secs = if secs == 0 { cfg.clip_seconds_for(&game) } else { secs };
         let t = Instant::now();
         match rec.save_clip(secs, &staging) {
             Ok(raw) => {

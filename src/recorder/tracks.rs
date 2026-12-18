@@ -44,6 +44,24 @@ pub fn plan(cfg: &Config) -> Vec<Vec<Source>> {
     tracks
 }
 
+/// What to call each track of `plan`, in the same order.
+pub fn names(cfg: &Config) -> Vec<String> {
+    plan(cfg)
+        .iter()
+        .map(|track| {
+            track
+                .iter()
+                .map(|s| match s {
+                    Source::System | Source::SystemExcept(_) => "System audio".to_string(),
+                    Source::Mic => "Microphone".to_string(),
+                    Source::App(name) => name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        })
+        .collect()
+}
+
 /// The `-a` argument of gpu-screen-recorder for each track.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn gsr_args(cfg: &Config) -> Vec<String> {

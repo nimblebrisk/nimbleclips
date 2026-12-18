@@ -43,6 +43,9 @@ pub struct Meta {
     pub favorite: bool,
     pub kind: Option<MediaKind>,
     pub duration: Option<f64>,
+    /// What is on each audio track, noted when the clip was saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -177,6 +180,9 @@ pub fn finalize(shared: &Arc<Shared>, raw: &Path, kind: MediaKind, game: String)
     shared.library.lock().unwrap().update(&dest, |m| {
         m.kind = Some(kind);
         m.game = Some(game.clone());
+        if kind != MediaKind::Screenshot {
+            m.tracks = crate::recorder::tracks::names(&cfg);
+        }
     });
     shared.log(format!("{} saved: {}", kind.noun(), dest.display()));
     crate::sound::play_if(
@@ -305,13 +311,23 @@ fn copy_meta(shared: &Shared, from: &Path, to: &Path) {
     shared.library.lock().unwrap().update(to, |n| {
         n.game = m.game;
         n.kind = m.kind;
+        n.tracks = m.tracks;
         n.duration = None;
     });
 }
 
 /// Cut [start, end]. `precise` re-encodes (frame-accurate); otherwise cuts at keyframes instantly.
 /// `replace` overwrites the original.
-pub fn spawn_trim(shared: Arc<Shared>, src: PathBuf, start: f64, end: f64, precise: bool, replace: bool) {
+/// `volumes`: one per audio track when they are to be changed, otherwise empty.
+pub fn spawn_trim(
+    shared: Arc<Shared>,
+    src: PathBuf,
+    start: f64,
+    end: f64,
+    precise: bool,
+    replace: bool,
+    volumes: Vec<f32>,
+) {
     let id = new_job(&shared, format!("Trimming {}", src.file_name().unwrap_or_default().to_string_lossy()));
     std::thread::spawn(move || {
         let r = (|| -> Result<PathBuf> {
@@ -333,16 +349,26 @@ pub fn spawn_trim(shared: Arc<Shared>, src: PathBuf, start: f64, end: f64, preci
                 format!("{dur:.3}"),
                 "-map".into(),
                 "0:v".into(),
-                "-map".into(),
-                "0:a?".into(),
             ];
-            if precise {
-                args.extend(
-                    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k"]
-                        .map(String::from),
-                );
+            if volumes.is_empty() {
+                args.extend(["-map".into(), "0:a?".into()]);
             } else {
-                args.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(String::from));
+                let (graph, maps) = crate::player::audio_graph(&volumes, false);
+                args.extend(["-filter_complex".into(), graph]);
+                for m in maps {
+                    args.extend(["-map".into(), m]);
+                }
+            }
+            if precise {
+                args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"].map(String::from));
+            } else {
+                args.extend(["-c:v", "copy", "-avoid_negative_ts", "make_zero"].map(String::from));
+            }
+            // New volumes mean the sound has to be encoded again; the picture doesn't.
+            if precise || !volumes.is_empty() {
+                args.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
+            } else {
+                args.extend(["-c:a", "copy"].map(String::from));
             }
             if ext == "mp4" || ext == "mov" {
                 args.extend(["-movflags".into(), "+faststart".into()]);
@@ -364,7 +390,7 @@ pub fn spawn_trim(shared: Arc<Shared>, src: PathBuf, start: f64, end: f64, preci
 
 /// Re-encode to fit in `target_mb` megabytes (two-pass H.264), ready to upload to chat
 /// apps with size limits. Audio tracks are mixed into one unless `keep_tracks` is set.
-pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64, keep_tracks: bool) {
+pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64, keep_tracks: bool, volumes: Vec<f32>) {
     let id = new_job(
         &shared,
         format!("Compressing {} to {target_mb} MB", src.file_name().unwrap_or_default().to_string_lossy()),
@@ -395,13 +421,15 @@ pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64, keep_tr
 
             let video_graph = format!("[0:v:0]scale=-2:{height}[v]");
             let mut graph = video_graph.clone();
-            let audio_maps: Vec<String> = match info.audio_streams {
-                n if keep_tracks || n < 2 => (0..n).map(|i| format!("0:a:{i}")).collect(),
-                n => {
-                    let ins: String = (0..n).map(|i| format!("[0:a:{i}]")).collect();
-                    graph.push_str(&format!(";{ins}amix=inputs={n}:normalize=0[a]"));
-                    vec!["[a]".to_string()]
-                }
+            let audio_maps: Vec<String> = if info.audio_streams == 0 {
+                Vec::new()
+            } else {
+                let mut levels = volumes.clone();
+                levels.resize(info.audio_streams, 1.0);
+                let (audio, maps) = crate::player::audio_graph(&levels, !keep_tracks);
+                graph.push(';');
+                graph.push_str(&audio);
+                maps
             };
             let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let dir = src.parent().context("no parent folder")?;
@@ -514,10 +542,10 @@ mod tests {
         let shared =
             Arc::new(Shared::new(Config { output_dir: dir.clone(), notifications: false, ..Config::default() }));
 
-        spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, false, false);
-        spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, true, false);
-        spawn_compress(shared.clone(), src.clone(), 1.0, false);
-        spawn_compress(shared.clone(), src.clone(), 1.5, true);
+        spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, false, false, Vec::new());
+        spawn_trim(shared.clone(), src.clone(), 2.0, 6.0, true, false, Vec::new());
+        spawn_compress(shared.clone(), src.clone(), 1.0, false, Vec::new());
+        spawn_compress(shared.clone(), src.clone(), 1.5, true, vec![0.0, 1.5]);
         let jobs = wait_jobs(&shared);
         let outputs: Vec<PathBuf> = jobs.iter().map(|j| j.result.clone().unwrap().unwrap()).collect();
 
@@ -535,8 +563,25 @@ mod tests {
         assert_eq!(kept.audio_streams, 2, "tracks are kept when asked");
         assert!(std::fs::metadata(&outputs[3]).unwrap().len() <= 1536 * 1024);
 
+        // New volumes: both tracks stay, the muted one silent, without touching the picture.
+        spawn_trim(shared.clone(), src.clone(), 0.0, 10.0, false, false, vec![0.0, 1.0]);
+        let done = wait_jobs(&shared);
+        let quiet = done.last().unwrap().result.clone().unwrap().unwrap();
+        assert_eq!(util::probe(&quiet).unwrap().audio_streams, 2);
+        let peak = |track: usize| -> f64 {
+            let out = util::command("ffmpeg")
+                .args(["-hide_banner", "-i"])
+                .arg(&quiet)
+                .args(["-map", &format!("0:a:{track}"), "-af", "volumedetect", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stderr).into_owned();
+            text.split("max_volume: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+        };
+        assert!(peak(0) < -60.0 && peak(1) > -40.0, "{} {}", peak(0), peak(1));
+
         // Replace in place.
-        spawn_trim(shared.clone(), src.clone(), 0.0, 5.0, true, true);
+        spawn_trim(shared.clone(), src.clone(), 0.0, 5.0, true, true, Vec::new());
         wait_jobs(&shared);
         assert!((util::probe(&src).unwrap().duration - 5.0).abs() < 0.2);
         let _ = std::fs::remove_dir_all(&dir);

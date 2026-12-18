@@ -41,6 +41,12 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
 - **Library:** thumbnails, filters (clips / recordings / screenshots / favorites),
   search, grouping by game. Clips are tagged with the focused app and can be
   sorted into a folder per game.
+- **Built-in player:** watch clips in the window, scrub, and expand the view. Space plays and
+  pauses.
+- **Volume per track:** set each audio track from 0 to 200%. It applies to playback and to the
+  copies you trim or compress.
+- **Per-game settings:** give a game its own clip length (Settings → Games). On Windows, with
+  game-only capture, also its own frame rate, quality and resolution.
 - **Editor:** trim (instantly at keyframes or frame-accurately), rename,
   favorite, delete, and **compress to a size limit** (8/10/25/50 MB…) for
   chat apps with upload limits.
@@ -59,7 +65,9 @@ Everything is local: nothing is uploaded anywhere.
 | Needed | Why | Install |
 | --- | --- | --- |
 | [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) | Screen capture on X11 **and Wayland** with any GPU | Arch: `pacman -S gpu-screen-recorder`. Other distros: see its page (the *native* package, not the Flatpak) |
-| ffmpeg | Thumbnails, trimming, compressing | `ffmpeg` from your distro |
+| ffmpeg | Thumbnails, playback, trimming, compressing | `ffmpeg` from your distro |
+
+Sound in the built-in player uses `pacat`, `pw-cat` or `aplay`, whichever is installed.
 
 Without gpu-screen-recorder, NimbleClips falls back to ffmpeg, which only works on X11.
 
