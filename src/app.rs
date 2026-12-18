@@ -30,7 +30,7 @@ const CARD_W: f32 = 240.0;
 const THUMB_H: f32 = CARD_W * 9.0 / 16.0;
 const CARD_H: f32 = THUMB_H + 54.0;
 /// The narrowest the clip editor gets.
-const EDITOR_MIN: f32 = 300.0;
+const EDITOR_MIN: f32 = 250.0;
 /// Limits of the interface size setting.
 const UI_SCALE_MIN: f32 = 0.75;
 const UI_SCALE_MAX: f32 = 2.5;
@@ -185,6 +185,9 @@ pub struct NimbleClipsApp {
     bulk_game: String,
     /// The clip view fills the window instead of sharing it with the grid.
     expanded: bool,
+    /// Narrow sidebars so the content breathes on half-screen windows.
+    library_sidebar_collapsed: bool,
+    settings_sidebar_collapsed: bool,
     first_frame: bool,
     start_minimized: bool,
     /// Pending notification-sound trim, shown as a small modal.
@@ -258,6 +261,8 @@ impl NimbleClipsApp {
             confirm_bulk_delete: false,
             bulk_game: String::new(),
             expanded: false,
+            library_sidebar_collapsed: false,
+            settings_sidebar_collapsed: false,
             first_frame: true,
             sound_trim: None,
             sound_decode: None,
@@ -2853,11 +2858,31 @@ impl eframe::App for NimbleClipsApp {
         let side = theme::bar().inner_margin(egui::Margin::symmetric(12, 12));
         match self.tab {
             Tab::Library => {
+                let collapsed = self.library_sidebar_collapsed;
+                let side_width = if collapsed { 44.0 } else { 204.0 };
                 egui::Panel::left("filters")
                     .resizable(false)
-                    .exact_size(204.0)
+                    .exact_size(side_width)
                     .frame(side)
-                    .show(ui, |ui| self.library_sidebar(ui));
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            if collapsed {
+                                if ui.button(">").clicked() {
+                                    self.library_sidebar_collapsed = false;
+                                }
+                            } else {
+                                ui.with_layout(
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        if ui.button("<").clicked() {
+                                            self.library_sidebar_collapsed = true;
+                                        }
+                                        self.library_sidebar(ui);
+                                    },
+                                );
+                            }
+                        });
+                    });
                 let center = egui::Frame::new().fill(theme::BG).inner_margin(16);
                 let room = ui.available_width() - CARD_W - 48.0;
                 if self.editor.is_some() && !self.expanded && room >= EDITOR_MIN {
@@ -2886,14 +2911,38 @@ impl eframe::App for NimbleClipsApp {
                 });
             }
             Tab::Settings => {
-                egui::Panel::left("pages").resizable(false).exact_size(204.0).frame(side).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for (page, name, _) in Page::ALL {
-                        if theme::nav_item(ui, self.page == page, name, None).clicked() {
-                            self.page = page;
-                        }
-                    }
-                });
+                let collapsed = self.settings_sidebar_collapsed;
+                let side_width = if collapsed { 44.0 } else { 204.0 };
+                egui::Panel::left("pages")
+                    .resizable(false)
+                    .exact_size(side_width)
+                    .frame(side)
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            if collapsed {
+                                if ui.button(">").clicked() {
+                                    self.settings_sidebar_collapsed = false;
+                                }
+                            } else {
+                                ui.with_layout(
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        if ui.button("<").clicked() {
+                                            self.settings_sidebar_collapsed = true;
+                                        }
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        for (page, name, _) in Page::ALL {
+                                            if theme::nav_item(ui, self.page == page, name, None)
+                                                .clicked()
+                                            {
+                                                self.page = page;
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    });
                 self.settings(ui);
             }
             Tab::Log => {
