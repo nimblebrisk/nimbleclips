@@ -265,8 +265,10 @@ pub struct Config {
     // Hotkeys
     pub hotkeys: Vec<Bind>,
 
-    /// Interface size on top of the system's own scaling; 1.0 = 100%.
+    // Interface size on top of the system's own scaling; 1.0 = 100%.
     pub ui_scale: f32,
+    /// Neon accent color used for highlights; RGB.
+    pub accent_color: [u8; 3],
 
     // Storage
     pub output_dir: PathBuf,
@@ -341,6 +343,7 @@ impl Default for Config {
             ],
             output_dir,
             ui_scale: 1.0,
+            accent_color: [0x5b, 0x7c, 0xfa],
             organize_by_game: true,
             max_storage_gb: 0.0,
             notifications: true,

@@ -11,7 +11,7 @@ use crate::hotkey::{Hotkey, Hotkeys, Mode};
 use crate::library::{self, Entry, MediaKind};
 use crate::player::Player;
 use crate::recorder::{self, Choice, SysInfo};
-use crate::theme::{self, ACCENT, GREEN, MUTED, RED, STRONG, YELLOW};
+use crate::theme::{self, GREEN, MUTED, RED, STRONG, YELLOW};
 use crate::timeline::{self, Grab, Waveforms};
 use crate::tray::Tray;
 use crate::util::{self, MediaInfo};
@@ -205,6 +205,10 @@ impl NimbleClipsApp {
         *shared.ctx.lock().unwrap() = Some(cc.egui_ctx.clone());
         theme::apply(&cc.egui_ctx);
         let cfg = shared.config();
+        theme::set_theme(
+            &cc.egui_ctx,
+            theme::Theme { accent: Color32::from_rgb(cfg.accent_color[0], cfg.accent_color[1], cfg.accent_color[2]) },
+        );
         cc.egui_ctx.set_zoom_factor(cfg.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX));
 
         // Thumbnail workers.
@@ -309,11 +313,11 @@ impl NimbleClipsApp {
         if let crate::update::State::Available(update) = state {
             let mut seen = crate::update::load_seen();
             if seen.dismissed != update.version {
-                egui::Panel::top("update").frame(theme::banner(ACCENT)).show(ui, |ui| {
+                egui::Panel::top("update").frame(theme::banner(theme::accent(ui))).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let kind = if update.prerelease { "pre-release " } else { "" };
                         ui.colored_label(STRONG, format!("NimbleClips {kind}{} is available.", update.version));
-                        if ui.add(theme::primary("See what's new")).clicked() {
+                        if ui.add(theme::primary(ui, "See what's new")).clicked() {
                             util::open_url(&update.url);
                         }
                         if ui.button("Not now").clicked() {
@@ -551,7 +555,7 @@ impl NimbleClipsApp {
     /// Save, record and screenshot, laid out from the right.
     fn actions(&self, ui: &mut egui::Ui, status: &Status, cfg: &Config) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clip = theme::primary(format!("Save last {}", fmt_secs(cfg.clip_seconds)));
+            let clip = theme::primary(ui, format!("Save last {}", fmt_secs(cfg.clip_seconds)));
             if ui.add_enabled(status.running, clip).clicked() {
                 self.send(Cmd::SaveClip(0));
             }
@@ -594,7 +598,7 @@ impl NimbleClipsApp {
                                 }
                             }
                             _ => {
-                                ui.add(egui::ProgressBar::new(j.progress).show_percentage().fill(ACCENT));
+                                ui.add(egui::ProgressBar::new(j.progress).show_percentage().fill(theme::accent(ui)));
                             }
                         }
                     });
@@ -854,7 +858,7 @@ impl NimbleClipsApp {
         let picked = self.picked.contains(&e.path);
         if picked || hovered || !self.picked.is_empty() {
             let tick = tick_box(rect);
-            painter.rect_filled(tick, 5.0, if picked { ACCENT } else { Color32::from_black_alpha(190) });
+            painter.rect_filled(tick, 5.0, if picked { theme::accent(ui) } else { Color32::from_black_alpha(190) });
             painter.rect_stroke(tick, 5.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
             if picked {
                 let mark = [(0.24, 0.52), (0.43, 0.72), (0.77, 0.3)]
@@ -863,9 +867,9 @@ impl NimbleClipsApp {
             }
         }
         let edge = if selected || picked {
-            egui::Stroke::new(2.0, ACCENT)
+            egui::Stroke::new(2.0, theme::accent(ui))
         } else if hovered {
-            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6))
+            egui::Stroke::new(1.0, theme::accent(ui).gamma_multiply(0.6))
         } else {
             egui::Stroke::new(1.0, theme::LINE)
         };
@@ -1059,7 +1063,7 @@ impl NimbleClipsApp {
                 } else {
                     MUTED
                 }))
-                .fill(if whole_selected { ACCENT } else { Color32::TRANSPARENT })
+                .fill(if whole_selected { theme::accent(ui) } else { Color32::TRANSPARENT })
                 .stroke(egui::Stroke::NONE);
                 if ui.add(whole).clicked() {
                     ed.window = None;
@@ -1069,7 +1073,7 @@ impl NimbleClipsApp {
                     let label = format!("{secs:.0} s");
                     let button =
                         egui::Button::new(RichText::new(&label).color(if selected { Color32::WHITE } else { MUTED }))
-                            .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                            .fill(if selected { theme::accent(ui) } else { Color32::TRANSPARENT })
                             .stroke(egui::Stroke::NONE);
                     if ui.add(button).clicked() {
                         ed.window = window_for(secs);
@@ -1178,7 +1182,7 @@ impl NimbleClipsApp {
                 }
                 ui.horizontal(|ui| {
                     let label = if player.playing() { "Pause" } else { "Play" };
-                    if ui.add(theme::primary(label).min_size(Vec2::new(76.0, 0.0))).clicked() {
+                    if ui.add(theme::primary(ui, label).min_size(Vec2::new(76.0, 0.0))).clicked() {
                         toggle = true;
                     }
                     ui.label(format!("{} / {}", util::fmt_duration(at), util::fmt_duration(dur)));
@@ -1425,7 +1429,7 @@ impl NimbleClipsApp {
                 ui.horizontal(|ui| {
                     ui.colored_label(YELLOW, "You have unsaved changes");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(theme::primary("Apply changes")).clicked() {
+                        if ui.add(theme::primary(ui, "Apply changes")).clicked() {
                             self.apply(&live);
                         }
                         if ui.button("Discard").clicked() {
@@ -1534,6 +1538,22 @@ impl NimbleClipsApp {
                     }
                 },
             );
+            theme::row(ui, "Accent colour", "The neon highlight colour used across the UI.", |ui| {
+                let mut color =
+                    Color32::from_rgb(self.cfg.accent_color[0], self.cfg.accent_color[1], self.cfg.accent_color[2]);
+                let response = theme::color_wheel(ui, &mut color);
+                let changed = color
+                    != Color32::from_rgb(self.cfg.accent_color[0], self.cfg.accent_color[1], self.cfg.accent_color[2]);
+                if changed {
+                    self.cfg.accent_color = [color[0], color[1], color[2]];
+                    if let Some(ctx) = self.shared.ctx.lock().unwrap().clone() {
+                        theme::set_theme(&ctx, theme::Theme { accent: color });
+                    }
+                    if response.drag_stopped() {
+                        let _ = self.cfg.save();
+                    }
+                }
+            });
         });
         let has_tray = self.tray.is_some();
         let c = &mut self.cfg;
@@ -1595,7 +1615,7 @@ impl NimbleClipsApp {
                         ui.colored_label(GREEN, "Up to date");
                     }
                     crate::update::State::Available(u) => {
-                        ui.colored_label(ACCENT, format!("{} is available", u.version));
+                        ui.colored_label(theme::accent(ui), format!("{} is available", u.version));
                         if ui.button("See what's new").clicked() {
                             util::open_url(&u.url);
                         }
@@ -1779,7 +1799,7 @@ impl NimbleClipsApp {
                     } else {
                         MUTED
                     }))
-                    .fill(if whole_selected { ACCENT } else { Color32::TRANSPARENT })
+                    .fill(if whole_selected { theme::accent(ui) } else { Color32::TRANSPARENT })
                     .stroke(egui::Stroke::NONE);
                     if ui.add(whole).clicked() {
                         new_window = Some(None);
@@ -1792,7 +1812,7 @@ impl NimbleClipsApp {
                         } else {
                             MUTED
                         }))
-                        .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                        .fill(if selected { theme::accent(ui) } else { Color32::TRANSPARENT })
                         .stroke(egui::Stroke::NONE);
                         if ui.add(button).clicked() {
                             new_window = Some(window_for(secs));
@@ -1820,7 +1840,7 @@ impl NimbleClipsApp {
                     let x = rect.left() + (i as f32 + 0.5) * bar_w;
                     let h = peaks[i] * half;
                     let inside = x >= sel_l && x <= sel_r;
-                    let color = if inside { theme::ACCENT } else { theme::MUTED.gamma_multiply(0.5) };
+                    let color = if inside { theme::accent(ui) } else { theme::MUTED.gamma_multiply(0.5) };
                     painter.rect_filled(
                         egui::Rect {
                             min: egui::Pos2::new(x - bar_w * 0.5, center - h),
@@ -1834,7 +1854,7 @@ impl NimbleClipsApp {
                     let gx = x_of(t);
                     painter.line_segment(
                         [egui::Pos2::new(gx, center - half * 1.1), egui::Pos2::new(gx, center + half * 1.1)],
-                        egui::Stroke::new(2.5, theme::ACCENT),
+                        egui::Stroke::new(2.5, theme::accent(ui)),
                     );
                     painter.rect_filled(
                         egui::Rect {
@@ -1842,7 +1862,7 @@ impl NimbleClipsApp {
                             max: egui::Pos2::new(gx + 4.5, center + 4.5),
                         },
                         2.0,
-                        theme::ACCENT,
+                        theme::accent(ui),
                     );
                 }
 
@@ -1941,7 +1961,7 @@ impl NimbleClipsApp {
                     if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
-                    apply = ui.add(theme::primary("Trim & use")).clicked();
+                    apply = ui.add(theme::primary(ui, "Trim & use")).clicked();
                 });
             });
 
@@ -2683,6 +2703,7 @@ fn capture_settings_changed(a: &Config, b: &Config) -> bool {
         c.max_storage_gb = 0.0;
         c.clip_seconds = 0;
         c.ui_scale = 1.0;
+        c.accent_color = [0x5b, 0x7c, 0xfa];
         c.close_to_tray = false;
         c.tray_hint_shown = false;
         c.save_sound = false;
