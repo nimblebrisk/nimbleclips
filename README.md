@@ -98,7 +98,7 @@ executable (`chmod +x nimbleclips-x86_64.AppImage`) and run it. Keep it somewher
 start-at-login and keybinds point at the file. You still need ffmpeg and gpu-screen-recorder
 from your distro.
 
-**Arch, CachyOS, EndeavourOS:** `packaging/aur` builds a proper package from the latest release:
+**Arch, CachyOS, EndeavourOS:** `packaging/aur` builds a proper package from a published release:
 
 ```sh
 git clone https://github.com/nimblebrisk/nimbleclips && cd nimbleclips/packaging/aur && makepkg -si
