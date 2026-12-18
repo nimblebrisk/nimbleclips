@@ -47,6 +47,10 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   copies you trim or compress.
 - **Per-game settings:** give a game its own clip length (Settings → Games). On Windows, with
   game-only capture, also its own frame rate, quality and resolution.
+- **Timeline:** a waveform for each audio track. Drag the handles to choose what to keep, or
+  press I and O at the playhead.
+- **Select several:** tick clips (or Ctrl-click, Shift-click, Ctrl+A) to favorite, move to
+  another game, or delete them together.
 - **Editor:** trim (instantly at keyframes or frame-accurately), rename,
   favorite, delete, and **compress to a size limit** (8/10/25/50 MB…) for
   chat apps with upload limits.

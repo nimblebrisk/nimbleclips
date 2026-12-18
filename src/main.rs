@@ -21,6 +21,7 @@ mod portal;
 mod recorder;
 mod sound;
 mod theme;
+mod timeline;
 mod tray;
 mod update;
 mod util;

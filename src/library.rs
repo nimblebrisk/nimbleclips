@@ -233,6 +233,44 @@ pub fn delete(shared: &Shared, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// File `path` under another game: its tag, its name if that starts with the old
+/// game's, and its folder when the library is sorted by game.
+pub fn set_game(shared: &Shared, path: &Path, game: &str) -> Result<PathBuf> {
+    let game = game.trim();
+    if game.is_empty() {
+        bail!("a game needs a name");
+    }
+    let cfg = shared.config();
+    let meta = shared.library.lock().unwrap().get(path);
+    let parent = path.parent().context("no parent folder")?;
+    let folder = util::sanitize(game);
+    // Only files already inside a kind's folder are sorted into game folders.
+    let sorted = [MediaKind::Clip, MediaKind::Screenshot].into_iter().find(|k| {
+        let base = cfg.output_dir.join(k.folder());
+        cfg.organize_by_game && (parent == base || parent.parent() == Some(base.as_path()))
+    });
+    let dir = sorted.map_or_else(|| parent.to_path_buf(), |k| cfg.output_dir.join(k.folder()).join(&folder));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let old = meta.game.or_else(|| {
+        let name = parent.file_name()?.to_string_lossy().into_owned();
+        stem.starts_with(&format!("{name} ")).then_some(name)
+    });
+    let new_stem = match old.and_then(|o| stem.strip_prefix(&format!("{} ", util::sanitize(&o))).map(str::to_string)) {
+        Some(rest) => format!("{folder} {rest}"),
+        None => stem.clone(),
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    let mut dest = dir.join(format!("{new_stem}.{ext}"));
+    if dest != path {
+        dest = util::unique_path(&dir, &new_stem, ext);
+        util::move_file(path, &dest)?;
+        shared.library.lock().unwrap().rename(path, &dest);
+    }
+    shared.library.lock().unwrap().update(&dest, |m| m.game = Some(game.to_string()));
+    mark_library_dirty(shared);
+    Ok(dest)
+}
+
 pub fn rename(shared: &Shared, path: &Path, new_stem: &str) -> Result<PathBuf> {
     let stem = util::sanitize(new_stem);
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -585,5 +623,30 @@ mod tests {
         wait_jobs(&shared);
         assert!((util::probe(&src).unwrap().duration - 5.0).abs() < 0.2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_to_another_game() {
+        let root = std::env::temp_dir().join(format!("nimbleclips-move-{}", std::process::id()));
+        let from = root.join("Clips/Desktop");
+        std::fs::create_dir_all(&from).unwrap();
+        let cfg = Config { output_dir: root.clone(), organize_by_game: true, ..Config::default() };
+        let shared = Shared::new(cfg);
+        let file = from.join("Desktop 2026-01-02 03-04-05.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        shared.library.lock().unwrap().update(&file, |m| {
+            m.game = Some("Desktop".into());
+            m.favorite = true;
+        });
+        let moved = set_game(&shared, &file, "Minecraft").unwrap();
+        assert_eq!(moved, root.join("Clips/Minecraft/Minecraft 2026-01-02 03-04-05.mp4"));
+        assert!(moved.is_file() && !file.exists());
+        let meta = shared.library.lock().unwrap().get(&moved);
+        assert!(meta.favorite && meta.game.as_deref() == Some("Minecraft"));
+        // A name the user chose is kept.
+        let named = moved.with_file_name("best jump.mp4");
+        std::fs::rename(&moved, &named).unwrap();
+        assert_eq!(set_game(&shared, &named, "Celeste").unwrap(), root.join("Clips/Celeste/best jump.mp4"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -12,6 +12,7 @@ use crate::library::{self, Entry, MediaKind};
 use crate::player::Player;
 use crate::recorder::{self, Choice, SysInfo};
 use crate::theme::{self, ACCENT, GREEN, MUTED, RED, STRONG, YELLOW};
+use crate::timeline::{self, Grab, Waveforms};
 use crate::tray::Tray;
 use crate::util::{self, MediaInfo};
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, Vec2};
@@ -107,6 +108,9 @@ struct Editor {
     scrub: Option<f64>,
     /// Carry on playing after the position slider is let go.
     resume: bool,
+    waveforms: Waveforms,
+    /// What a press on the timeline took hold of.
+    grab: Option<Grab>,
     /// A volume changed while playing; restart once the slider is released.
     volume_changed: bool,
     track_names: Vec<String>,
@@ -147,6 +151,11 @@ pub struct NimbleClipsApp {
     access_result: Arc<Mutex<Option<(bool, Result<(), String>)>>>,
     toasts: Vec<(String, bool, Instant)>,
     update_requested: bool,
+    /// Clips ticked in the grid, and where a Shift-click range starts.
+    picked: HashSet<PathBuf>,
+    anchor: Option<PathBuf>,
+    confirm_bulk_delete: bool,
+    bulk_game: String,
     /// The clip view fills the window instead of sharing it with the grid.
     expanded: bool,
     first_frame: bool,
@@ -209,6 +218,10 @@ impl NimbleClipsApp {
             access_result: Default::default(),
             toasts: Vec::new(),
             update_requested: false,
+            picked: HashSet::new(),
+            anchor: None,
+            confirm_bulk_delete: false,
+            bulk_game: String::new(),
             expanded: false,
             first_frame: true,
         };
@@ -422,7 +435,10 @@ impl NimbleClipsApp {
             .as_ref()
             .filter(|i| i.duration > 0.0)
             .map(|i| Player::new(&e.path, i.duration, i.width, i.height, i.fps, i.audio_streams));
+        let waveforms = Waveforms::load(&e.path, dur, tracks, ctx.clone());
         self.editor = Some(Editor {
+            waveforms,
+            grab: None,
             bytes: std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0),
             player,
             frame: None,
@@ -648,6 +664,12 @@ impl NimbleClipsApp {
 
     fn library_grid(&mut self, ui: &mut egui::Ui) {
         let items = self.visible_entries();
+        // Never act on something a filter has hidden.
+        self.picked.retain(|p| items.iter().any(|e| &e.path == p));
+        self.selection_keys(ui, &items);
+        if !self.picked.is_empty() {
+            self.selection_bar(ui, &items);
+        }
         if items.is_empty() {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -685,9 +707,21 @@ impl NimbleClipsApp {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for e in items.iter().skip(row * cols).take(cols) {
                         let resp = self.card(ui, e, selected.as_ref() == Some(&e.path));
-                        if resp.double_clicked() {
+                        let (command, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                        let on_box =
+                            resp.interact_pointer_pos().is_some_and(|p| tick_box(resp.rect).expand(4.0).contains(p));
+                        if resp.clicked() && shift {
+                            self.pick_range(&items, &e.path);
+                        } else if resp.clicked() && (command || on_box || !self.picked.is_empty()) {
+                            if !self.picked.remove(&e.path) {
+                                self.picked.insert(e.path.clone());
+                            }
+                            self.anchor = Some(e.path.clone());
+                            self.confirm_bulk_delete = false;
+                        } else if resp.double_clicked() {
                             played = Some(e.path.clone());
                         } else if resp.clicked() {
+                            self.anchor = Some(e.path.clone());
                             clicked = Some(e.clone());
                         }
                     }
@@ -782,7 +816,18 @@ impl NimbleClipsApp {
             egui::FontId::proportional(12.0),
             MUTED,
         );
-        let edge = if selected {
+        let picked = self.picked.contains(&e.path);
+        if picked || hovered || !self.picked.is_empty() {
+            let tick = tick_box(rect);
+            painter.rect_filled(tick, 5.0, if picked { ACCENT } else { Color32::from_black_alpha(190) });
+            painter.rect_stroke(tick, 5.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
+            if picked {
+                let mark = [(0.24, 0.52), (0.43, 0.72), (0.77, 0.3)]
+                    .map(|(x, y)| tick.min + Vec2::new(x * tick.width(), y * tick.height()));
+                painter.add(egui::Shape::line(mark.to_vec(), egui::Stroke::new(2.0, Color32::WHITE)));
+            }
+        }
+        let edge = if selected || picked {
             egui::Stroke::new(2.0, ACCENT)
         } else if hovered {
             egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.6))
@@ -791,6 +836,117 @@ impl NimbleClipsApp {
         };
         painter.rect_stroke(rect, theme::RADIUS, edge, egui::StrokeKind::Inside);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// Ctrl+A ticks everything shown, Esc unticks, Delete asks to delete.
+    fn selection_keys(&mut self, ui: &egui::Ui, items: &[Entry]) {
+        if ui.ctx().memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let (all, none, delete) = ui.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Delete),
+            )
+        });
+        if all {
+            self.picked = items.iter().map(|e| e.path.clone()).collect();
+        }
+        if none {
+            self.picked.clear();
+            self.confirm_bulk_delete = false;
+        }
+        if delete && !self.picked.is_empty() {
+            self.confirm_bulk_delete = true;
+        }
+    }
+
+    fn pick_range(&mut self, items: &[Entry], to: &Path) {
+        let index = |p: &Path| items.iter().position(|e| e.path == p);
+        let Some(end) = index(to) else { return };
+        let start = self.anchor.as_deref().and_then(index).unwrap_or(end);
+        self.picked.extend(items[start.min(end)..=start.max(end)].iter().map(|e| e.path.clone()));
+        self.confirm_bulk_delete = false;
+    }
+
+    fn selection_bar(&mut self, ui: &mut egui::Ui, items: &[Entry]) {
+        let chosen: Vec<&Entry> = items.iter().filter(|e| self.picked.contains(&e.path)).collect();
+        let all_favorite = chosen.iter().all(|e| e.favorite);
+        let size: u64 = chosen.iter().map(|e| e.size).sum();
+        let mut games: Vec<String> = self.entries.iter().map(|e| e.game.clone()).filter(|g| !g.is_empty()).collect();
+        games.sort_by_key(|g| g.to_lowercase());
+        games.dedup();
+        let (mut favorite, mut delete, mut clear) = (false, false, false);
+        let mut set_game = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{} selected · {}", chosen.len(), util::human_size(size))).strong());
+            if ui.button("Select all").clicked() {
+                self.picked = items.iter().map(|e| e.path.clone()).collect();
+            }
+            favorite = ui.button(if all_favorite { "Unfavorite" } else { "Favorite" }).clicked();
+            egui::ComboBox::from_id_salt("bulk_game").selected_text("Move to game").width(150.0).show_ui(ui, |ui| {
+                for g in &games {
+                    if ui.selectable_label(false, g).clicked() {
+                        set_game = Some(g.clone());
+                    }
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.bulk_game).hint_text("or a new name").desired_width(120.0));
+            let typed = self.bulk_game.trim();
+            if ui.add_enabled(!typed.is_empty(), egui::Button::new("Move")).clicked() {
+                set_game = Some(typed.to_string());
+            }
+            let label = if self.confirm_bulk_delete {
+                format!("Click again to delete {} permanently", chosen.len())
+            } else {
+                "Delete".into()
+            };
+            delete = ui.add(egui::Button::new(RichText::new(label).color(RED))).clicked();
+            clear = ui.button("Cancel").clicked();
+        });
+        ui.add_space(8.0);
+        if delete && !self.confirm_bulk_delete {
+            self.confirm_bulk_delete = true;
+            return;
+        }
+        if clear {
+            self.picked.clear();
+            self.confirm_bulk_delete = false;
+            return;
+        }
+        if !(favorite || delete || set_game.is_some()) {
+            return;
+        }
+        let paths: Vec<PathBuf> = chosen.iter().map(|e| e.path.clone()).collect();
+        // An open file can't be moved or deleted on Windows.
+        if (delete || set_game.is_some()) && self.editor.as_ref().is_some_and(|ed| self.picked.contains(&ed.path)) {
+            self.editor = None;
+        }
+        let shared = self.shared.clone();
+        let mut failed = Vec::new();
+        for path in &paths {
+            let result = if delete {
+                library::delete(&shared, path)
+            } else if let Some(game) = &set_game {
+                library::set_game(&shared, path, game).map(|_| ())
+            } else {
+                shared.library.lock().unwrap().update(path, |m| m.favorite = !all_favorite);
+                Ok(())
+            };
+            if let Err(e) = result {
+                failed.push(format!("{e:#}"));
+            }
+        }
+        if let Some(first) = failed.first() {
+            self.toast(format!("{} of {} failed: {first}", failed.len(), paths.len()), true);
+        }
+        if delete || set_game.is_some() {
+            self.picked.clear();
+            self.bulk_game.clear();
+        }
+        self.confirm_bulk_delete = false;
+        self.rescan();
     }
 
     fn editor_panel(&mut self, ui: &mut egui::Ui) {
@@ -880,21 +1036,55 @@ impl NimbleClipsApp {
             });
             if let Some(player) = ed.player.as_mut() {
                 let dur = player.duration;
-                let mut at = ed.scrub.unwrap_or_else(|| player.position());
-                ui.spacing_mut().slider_width = ui.available_width() - 8.0;
-                let bar = ui.add(egui::Slider::new(&mut at, 0.0..=dur).show_value(false));
-                if bar.changed() {
+                let view = timeline::View {
+                    duration: dur,
+                    start: ed.start,
+                    end: ed.end,
+                    position: ed.scrub.unwrap_or_else(|| player.position()),
+                    waveforms: &ed.waveforms,
+                    names: &ed.track_names,
+                    volumes: &player.volumes,
+                };
+                let moved = timeline::show(ui, view, &mut ed.grab);
+                if let Some((part, t)) = moved {
+                    let t = match part {
+                        Grab::Start => {
+                            ed.start = t.min((ed.end - 0.5).max(0.0));
+                            ed.start
+                        }
+                        Grab::End => {
+                            ed.end = t.max((ed.start + 0.5).min(dur));
+                            ed.end
+                        }
+                        Grab::Head => t,
+                    };
                     if player.playing() {
                         player.pause();
-                        ed.resume = true;
+                        ed.resume = part == Grab::Head;
                     }
-                    ed.scrub = Some(at);
+                    // Holding still shouldn't decode the same picture again and again.
+                    if ed.scrub.unwrap_or_else(|| player.position()) != t {
+                        ed.scrub = Some(t);
+                    }
                 }
-                if ed.resume && !bar.dragged() && !bar.is_pointer_button_down_on() {
+                if ed.resume && ed.grab.is_none() {
                     ed.resume = false;
-                    ed.scrub = None;
+                    let at = ed.scrub.take().unwrap_or_else(|| player.position());
                     if let Err(e) = player.play(at, dur) {
                         shared.error(format!("{e:#}"));
+                    }
+                }
+                if ed.resume {
+                    ui.ctx().request_repaint();
+                }
+                let at = ed.scrub.unwrap_or_else(|| player.position());
+                // I and O mark the selection at the playhead.
+                if ui.ctx().memory(|m| m.focused().is_none()) {
+                    if ui.input(|i| i.key_pressed(egui::Key::I)) {
+                        ed.start = at.min((ed.end - 0.5).max(0.0));
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::O)) {
+                        ed.end = at.max((ed.start + 0.5).min(dur));
                     }
                 }
                 ui.horizontal(|ui| {
@@ -978,36 +1168,29 @@ impl NimbleClipsApp {
                 ui.separator();
                 ui.label(RichText::new("Trim").strong());
                 let dur = info.duration;
-                ui.spacing_mut().slider_width = (ui.available_width() - 110.0).max(120.0);
-                let s_changed = ui
-                    .add(
-                        egui::Slider::new(&mut ed.start, 0.0..=dur)
-                            .text("start")
-                            .custom_formatter(|v, _| util::fmt_duration(v)),
-                    )
-                    .changed();
-                let e_changed = ui
-                    .add(
-                        egui::Slider::new(&mut ed.end, 0.0..=dur)
-                            .text("end")
-                            .custom_formatter(|v, _| util::fmt_duration(v)),
-                    )
-                    .changed();
-                if ed.end < ed.start + 0.5 {
-                    if s_changed {
-                        ed.end = (ed.start + 0.5).min(dur);
-                    } else {
-                        ed.start = (ed.end - 0.5).max(0.0);
-                    }
+                ui.label(
+                    RichText::new(format!(
+                        "{} to {}, {} long",
+                        util::fmt_duration(ed.start),
+                        util::fmt_duration(ed.end),
+                        util::fmt_duration(ed.end - ed.start)
+                    ))
+                    .weak(),
+                );
+                if let Some(player) = ed.player.as_ref() {
+                    ui.horizontal_wrapped(|ui| {
+                        let at = ed.scrub.unwrap_or_else(|| player.position());
+                        if ui.button("Start here").on_hover_text("Begin the selection at the playhead (I)").clicked() {
+                            ed.start = at.min((ed.end - 0.5).max(0.0));
+                        }
+                        if ui.button("End here").on_hover_text("End the selection at the playhead (O)").clicked() {
+                            ed.end = at.max((ed.start + 0.5).min(dur));
+                        }
+                        if ui.button("Reset").on_hover_text("Select the whole clip").clicked() {
+                            (ed.start, ed.end) = (0.0, dur);
+                        }
+                    });
                 }
-                if (s_changed || e_changed)
-                    && let Some(player) = ed.player.as_mut()
-                {
-                    player.pause();
-                    ed.scrub = Some(if s_changed { ed.start } else { ed.end });
-                    ui.ctx().request_repaint();
-                }
-                ui.label(RichText::new(format!("Selection: {}", util::fmt_duration(ed.end - ed.start))).weak());
                 ui.checkbox(&mut ed.precise, "Frame-accurate (re-encodes, slower)")
                     .on_hover_text("Off: cuts instantly at the nearest keyframe (up to ~2 s early).");
                 // Only hand volumes on when one of them was moved.
@@ -2011,6 +2194,11 @@ impl NimbleClipsApp {
             ui.label(RichText::new(if backend.is_empty() { "(nothing yet)" } else { &backend }).monospace().small());
         });
     }
+}
+
+/// The tick box in the corner of a card's picture.
+fn tick_box(card: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(card.min + Vec2::new(8.0, THUMB_H - 28.0), Vec2::splat(20.0))
 }
 
 fn capture_settings_changed(a: &Config, b: &Config) -> bool {
