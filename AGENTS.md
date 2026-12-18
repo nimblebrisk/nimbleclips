@@ -45,9 +45,9 @@ A Linux CI job can fail on a package mirror or container registry outage; rerun 
 
 ## Running a test copy
 
-The maintainer or user may have NimbleClips running. A second launch talks to the running
-one (so `nimbleclips save` and friends act on *their* copy, and launching again only shows their window), and it shares
-their settings and library. Isolate a test copy:
+The maintainer or user may have NimbleClips running. A second launch only shows that copy's
+window, and `nimbleclips save` and friends act on it. A test copy also shares its settings and
+library unless isolated:
 
 - set `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_RUNTIME_DIR` to scratch
   folders (on Wayland, then give `WAYLAND_DISPLAY` as an absolute path);
