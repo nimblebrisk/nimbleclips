@@ -583,24 +583,12 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
 /// colour intact, including its saturation.
 pub fn color_wheel(ui: &mut Ui, color: &mut Color32) {
     let (mut hue, mut saturation, mut value, _) = hsva_of(*color);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])).monospace().color(STRONG));
-        ui.label(RichText::new(format!("Hue {:.0}° · Brightness {:.0}%", hue, value * 100.0)).small().color(MUTED));
-    });
+    ui.label(
+        RichText::new(format!("#{:02x}{:02x}{:02x} · Hue {:.0}°", color[0], color[1], color[2], hue))
+            .monospace()
+            .color(MUTED),
+    );
     let width = ui.available_width();
-    let mut brightness_changed = false;
-    ui.scope(|ui| {
-        ui.spacing_mut().slider_width = (width - 88.0).clamp(36.0, 132.0);
-        brightness_changed = ui
-            .add(
-                egui::Slider::new(&mut value, 0.35..=1.0)
-                    .clamping(egui::SliderClamping::Edits)
-                    .text("Brightness")
-                    .show_value(false),
-            )
-            .changed();
-    });
-
     let size = width.clamp(1.0, 176.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
     let center = rect.center();
@@ -617,6 +605,19 @@ pub fn color_wheel(ui: &mut Ui, color: &mut Color32) {
             picked = true;
         }
     }
+    let brightness = format!("Brightness {:.0}%", value * 100.0);
+    let brightness_changed = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = (width - 116.0).clamp(30.0, 132.0);
+            ui.add(
+                egui::Slider::new(&mut value, 0.35..=1.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .text(brightness)
+                    .show_value(false),
+            )
+            .changed()
+        })
+        .inner;
     if brightness_changed || picked {
         *color = hsv_to_rgb(hue, saturation, value);
     }

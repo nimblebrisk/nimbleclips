@@ -1849,7 +1849,7 @@ impl NimbleClipsApp {
         }
     }
 
-    fn settings_general(&mut self, ui: &mut egui::Ui) {
+    fn settings_appearance(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "Appearance", |ui| {
             theme::row(
                 ui,
@@ -1858,23 +1858,25 @@ impl NimbleClipsApp {
                 |ui| {
                     let current = (self.cfg.ui_scale * 100.0).round() as u32;
                     let mut chosen = current;
-                    egui::ComboBox::from_id_salt("scale").selected_text(format!("{current}%")).show_ui(ui, |ui| {
-                        for percent in [80, 90, 100, 110, 125, 150, 175, 200, 250] {
-                            ui.selectable_value(&mut chosen, percent, format!("{percent}%"));
-                        }
-                    });
+                    egui::ComboBox::from_id_salt("scale")
+                        .width(ui.available_width().min(140.0))
+                        .selected_text(format!("{current}%"))
+                        .show_ui(ui, |ui| {
+                            for percent in [80, 90, 100, 110, 125, 150, 175, 200, 250] {
+                                ui.selectable_value(&mut chosen, percent, format!("{percent}%"));
+                            }
+                        });
                     if chosen != current {
                         ui.ctx().set_zoom_factor(chosen as f32 / 100.0);
                         self.set_ui_scale(chosen as f32 / 100.0);
                     }
                 },
             );
-            theme::row(ui, "Accent colour", "The neon highlight colour used across the UI.", |ui| {
+            theme::divider(ui);
+            theme::row(ui, "Accent colour", "Used for highlights across the app.", |ui| {
                 let mut color =
                     Color32::from_rgb(self.cfg.accent_color[0], self.cfg.accent_color[1], self.cfg.accent_color[2]);
-                ui.vertical(|ui| {
-                    theme::color_wheel(ui, &mut color);
-                });
+                ui.vertical_centered(|ui| theme::color_wheel(ui, &mut color));
                 let rgb = [color[0], color[1], color[2]];
                 if rgb != self.cfg.accent_color {
                     self.cfg.accent_color = rgb;
@@ -1882,6 +1884,9 @@ impl NimbleClipsApp {
                 }
             });
         });
+    }
+
+    fn settings_behaviour_and_window(&mut self, ui: &mut egui::Ui) {
         let has_tray = self.tray.is_some();
         let c = &mut self.cfg;
         theme::section(ui, "Behaviour", |ui| {
@@ -1914,6 +1919,32 @@ impl NimbleClipsApp {
                 }
             });
         });
+    }
+
+    fn settings_general(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        if width >= 620.0 {
+            let appearance = (width * 0.44).min(340.0).floor();
+            ui.horizontal_top(|ui| {
+                let spacing = 14.0;
+                ui.spacing_mut().item_spacing.x = spacing;
+                ui.vertical(|ui| {
+                    ui.set_width(appearance);
+                    self.settings_appearance(ui);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(width - appearance - spacing);
+                    self.settings_behaviour_and_window(ui);
+                });
+            });
+        } else {
+            ui.vertical(|ui| {
+                ui.set_width(width.min(340.0));
+                self.settings_appearance(ui);
+            });
+            self.settings_behaviour_and_window(ui);
+        }
+        let c = &mut self.cfg;
         theme::section(ui, "Updates", |ui| {
             let state = self.shared.update.lock().unwrap().clone();
             let mut check = false;
