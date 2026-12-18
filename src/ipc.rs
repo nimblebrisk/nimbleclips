@@ -16,6 +16,7 @@ pub fn parse(line: &str) -> Option<Cmd> {
         "save" | "clip" => Some(Cmd::SaveClip(words.next().and_then(|s| s.parse().ok()).unwrap_or(0))),
         "screenshot" => Some(Cmd::Screenshot),
         "record" => Some(Cmd::ToggleRecording),
+        "mute-mic" | "mic" => Some(Cmd::ToggleMic),
         "show" => Some(Cmd::Show),
         "ping" => Some(Cmd::Ping),
         _ => None,

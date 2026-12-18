@@ -2,6 +2,7 @@
 //! limits, and the trim / compress jobs.
 
 use crate::engine::{Event, Job, Shared, mark_library_dirty};
+use crate::recorder::tracks;
 use crate::util;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -464,6 +465,13 @@ pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64, keep_tr
             } else {
                 let mut levels = volumes.clone();
                 levels.resize(info.audio_streams, 1.0);
+                // Silence the mic track if the user muted it.
+                let cfg = shared.config();
+                if cfg.mic_muted {
+                    if let Some(i) = tracks::mic_track_index(&cfg).filter(|&i| i < levels.len()) {
+                        levels[i] = 0.0;
+                    }
+                }
                 let (audio, maps) = crate::player::audio_graph(&levels, !keep_tracks);
                 graph.push(';');
                 graph.push_str(&audio);
@@ -516,6 +524,178 @@ pub fn spawn_compress(shared: Arc<Shared>, src: PathBuf, target_mb: f64, keep_tr
             r?;
             copy_meta(&shared, &src, &out);
             Ok(out)
+        })();
+        finish_job(&shared, id, r);
+    });
+}
+
+/// Per-track volume, optionally with noise suppression on the mic track. Each track
+/// stays separate (no mixing): maps are `[a0]`, `[a1]`, … in file order.
+fn audio_encode_graph(volumes: &[f32], mic_idx: Option<usize>, denoise: bool) -> (String, Vec<String>) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut maps: Vec<String> = Vec::new();
+    for (i, v) in volumes.iter().enumerate() {
+        let vol = v.max(0.0);
+        let mut filters: Vec<String> = Vec::new();
+        if denoise && mic_idx == Some(i) {
+            filters.push("afftdn=nr=12".into());
+        }
+        filters.push(format!("volume={vol:.2}"));
+        parts.push(format!("[0:a:{i}]{}[a{i}]", filters.join(",")));
+        maps.push(format!("[a{i}]"));
+    }
+    (parts.join(";"), maps)
+}
+
+/// Re-encode the audio of `src` (video copied) so the mic is silenced when
+/// `mute_mic` is on and/or background noise is reduced when `denoise` is on, then
+/// file the result in the library.
+pub fn spawn_save_processed(
+    shared: Arc<Shared>,
+    src: PathBuf,
+    kind: MediaKind,
+    game: String,
+    mute_mic: bool,
+    denoise: bool,
+) {
+    let id =
+        new_job(&shared, format!("Processing audio for {}", src.file_name().unwrap_or_default().to_string_lossy()));
+    std::thread::spawn(move || {
+        let r = (|| -> Result<PathBuf> {
+            let info = util::probe(&src)?;
+            if info.duration <= 0.0 {
+                bail!("could not read the clip's duration");
+            }
+            let dur = info.duration.max(0.1);
+            let cfg = shared.config();
+            let mic_idx = if mute_mic || denoise { tracks::mic_track_index(&cfg) } else { None };
+            let mut volumes: Vec<f32> = vec![1.0; info.audio_streams];
+            if mute_mic {
+                if let Some(i) = mic_idx.filter(|&i| i < volumes.len()) {
+                    volumes[i] = 0.0;
+                }
+            }
+            let (graph, maps) = audio_encode_graph(&volumes, mic_idx.filter(|_| denoise), denoise);
+            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = src.parent().context("no parent folder")?;
+            let out = util::unique_path(dir, &format!("{stem} (processed)"), ext);
+            let mut args: Vec<String> = vec![
+                "-ss".into(),
+                "0".into(),
+                "-i".into(),
+                src.to_string_lossy().into(),
+                "-t".into(),
+                format!("{dur:.3}"),
+                "-map".into(),
+                "0:v:0".into(),
+                "-c:v".into(),
+                "copy".into(),
+                "-avoid_negative_ts".into(),
+                "make_zero".into(),
+            ];
+            if maps.is_empty() {
+                args.push("-an".into());
+            } else {
+                args.push("-filter_complex".into());
+                args.push(graph);
+                for m in maps {
+                    args.push("-map".into());
+                    args.push(m);
+                }
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            }
+            if ext == "mp4" || ext == "mov" || ext == "mkv" {
+                args.extend(["-movflags".into(), "+faststart".into()]);
+            }
+            args.push(out.to_string_lossy().into());
+            run_ffmpeg_progress(&shared, id, &args, dur, 0.0, 1.0)?;
+            let _ = std::fs::remove_file(&src);
+            let moved = finalize(&shared, &out, kind, game)?;
+            Ok(moved)
+        })();
+        finish_job(&shared, id, r);
+    });
+}
+
+/// Export `src` as an animated GIF next to the original, via ffmpeg's two-pass
+/// palette (useful where chat apps don't take video).
+pub fn spawn_gif(shared: Arc<Shared>, src: PathBuf) {
+    let id = new_job(&shared, format!("Exporting GIF {}", src.file_name().unwrap_or_default().to_string_lossy()));
+    std::thread::spawn(move || {
+        let r = (|| -> Result<PathBuf> {
+            let info = util::probe(&src)?;
+            if info.duration <= 0.0 {
+                bail!("could not read the clip's duration");
+            }
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = src.parent().context("no parent folder")?;
+            let out = util::unique_path(dir, &format!("{stem} (gif)"), "gif");
+            let pal = util::cache_dir().join(format!("palette-{id}.png"));
+            let scale = "scale=-2:720:flags=lanczos";
+            let p1 = vec![
+                "-i".into(),
+                src.to_string_lossy().into(),
+                "-vf".into(),
+                format!("{scale},palettegen").into(),
+                pal.to_string_lossy().into(),
+            ];
+            run_ffmpeg_progress(&shared, id, &p1, info.duration, 0.0, 0.5)?;
+            let p2 = vec![
+                "-i".into(),
+                src.to_string_lossy().into(),
+                "-i".into(),
+                pal.to_string_lossy().into(),
+                "-lavfi".into(),
+                format!("{scale},paletteuse").into(),
+                out.to_string_lossy().into(),
+            ];
+            let r = run_ffmpeg_progress(&shared, id, &p2, info.duration, 0.5, 0.5);
+            let _ = std::fs::remove_file(&pal);
+            r?;
+            shared.log(format!("Exported GIF: {}", out.display()));
+            Ok(out)
+        })();
+        finish_job(&shared, id, r);
+    });
+}
+
+/// Join several clips into one (concat demuxer, stream-copied). Works best when the
+/// clips share the same codec and resolution. The merged clip is filed under the
+/// first clip's game.
+pub fn spawn_merge(shared: Arc<Shared>, srcs: Vec<PathBuf>, game: String) {
+    let id = new_job(&shared, format!("Merging {} clip{}", srcs.len(), if srcs.len() == 1 { "" } else { "s" }));
+    std::thread::spawn(move || {
+        let r = (|| -> Result<PathBuf> {
+            if srcs.is_empty() {
+                bail!("nothing to merge");
+            }
+            let list = util::cache_dir().join(format!("merge-{id}.txt"));
+            let mut lines = String::new();
+            for s in &srcs {
+                let p = s.to_string_lossy().replace('\'', "'\\''");
+                lines.push_str(&format!("file '{p}'\n"));
+            }
+            std::fs::write(&list, lines)?;
+            let cfg = shared.config();
+            let dir = cfg.output_dir.join("Clips");
+            std::fs::create_dir_all(&dir)?;
+            let out = util::unique_path(&dir, &format!("merged {}", util::timestamp()), "mkv");
+            let args = vec![
+                "-f".into(),
+                "concat".into(),
+                "-safe".into(),
+                "0".into(),
+                "-i".into(),
+                list.to_string_lossy().into(),
+                "-c".into(),
+                "copy".into(),
+                out.to_string_lossy().into(),
+            ];
+            run_ffmpeg_progress(&shared, id, &args, 0.0, 0.0, 1.0)?;
+            let _ = std::fs::remove_file(&list);
+            let moved = finalize(&shared, &out, MediaKind::Clip, game)?;
+            Ok(moved)
         })();
         finish_job(&shared, id, r);
     });
@@ -622,6 +802,174 @@ mod tests {
         spawn_trim(shared.clone(), src.clone(), 0.0, 5.0, true, true, Vec::new());
         wait_jobs(&shared);
         assert!((util::probe(&src).unwrap().duration - 5.0).abs() < 0.2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 10 s with two audio tracks (system sine, then mic sine), like a real clip.
+    fn two_tracks(dir: &Path) -> PathBuf {
+        let src = dir.join("sample.mp4");
+        util::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=30:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:d=10",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "60",
+            "-c:a",
+            "aac",
+            &src.to_string_lossy(),
+        ])
+        .unwrap();
+        src
+    }
+
+    #[test]
+    fn mic_is_silenced_on_save() {
+        if !util::has_tool("ffmpeg", "-version") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nimbleclips-mic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = two_tracks(&dir);
+        let cfg = Config {
+            record_mic: true,
+            separate_audio_tracks: true,
+            output_dir: dir.clone(),
+            notifications: false,
+            ..Config::default()
+        };
+        let shared = Arc::new(Shared::new(cfg));
+        // Audio: track 0 = system, track 1 = mic. Save with the mic muted.
+        spawn_save_processed(shared.clone(), src, MediaKind::Clip, "Test".into(), true, false);
+        let done = wait_jobs(&shared);
+        let out = done.last().unwrap().result.clone().unwrap().unwrap();
+        let info = util::probe(&out).unwrap();
+        assert_eq!(info.audio_streams, 2);
+        let peak = |track: usize| -> f64 {
+            let o = util::command("ffmpeg")
+                .args(["-hide_banner", "-i"])
+                .arg(&out)
+                .args(["-map", &format!("0:a:{track}"), "-af", "volumedetect", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            let t = String::from_utf8_lossy(&o.stderr);
+            t.split("max_volume: ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+        };
+        assert!(peak(0) > -40.0, "system audio should stay audible");
+        assert!(peak(1) < -60.0, "mic should be silenced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn denoise_keeps_tracks() {
+        if !util::has_tool("ffmpeg", "-version") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nimbleclips-denoise-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = two_tracks(&dir);
+        let cfg = Config {
+            record_mic: true,
+            separate_audio_tracks: true,
+            output_dir: dir.clone(),
+            notifications: false,
+            ..Config::default()
+        };
+        let shared = Arc::new(Shared::new(cfg));
+        // Noise reduction only: both tracks survive, mic no longer muted.
+        spawn_save_processed(shared.clone(), src, MediaKind::Clip, "Test".into(), false, true);
+        let done = wait_jobs(&shared);
+        let out = done.last().unwrap().result.clone().unwrap().unwrap();
+        assert_eq!(util::probe(&out).unwrap().audio_streams, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gif_export() {
+        if !util::has_tool("ffmpeg", "-version") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nimbleclips-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = two_tracks(&dir);
+        let shared =
+            Arc::new(Shared::new(Config { output_dir: dir.clone(), notifications: false, ..Config::default() }));
+        spawn_gif(shared.clone(), src.clone());
+        let done = wait_jobs(&shared);
+        let out = done.last().unwrap().result.clone().unwrap().unwrap();
+        assert!(out.extension().and_then(|e| e.to_str()) == Some("gif"));
+        assert!(std::fs::metadata(&out).unwrap().len() > 1024);
+        // GIF header.
+        let magic = std::fs::read(&out).unwrap();
+        assert_eq!(&magic[..6], b"GIF89a");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merging_clips() {
+        if !util::has_tool("ffmpeg", "-version") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("nimbleclips-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = two_tracks(&dir);
+        let b = dir.join("second.mp4");
+        util::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=30:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=660:d=3",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            &b.to_string_lossy(),
+        ])
+        .unwrap();
+        let shared =
+            Arc::new(Shared::new(Config { output_dir: dir.clone(), notifications: false, ..Config::default() }));
+        spawn_merge(shared.clone(), vec![a, b], "Test".into());
+        let done = wait_jobs(&shared);
+        let out = done.last().unwrap().result.clone().unwrap().unwrap();
+        // Copied streams and different stream counts still make a playable mkv.
+        let info = util::probe(&out).unwrap();
+        assert!((info.duration - 13.0).abs() < 1.0, "duration {}", info.duration);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

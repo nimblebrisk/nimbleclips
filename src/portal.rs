@@ -90,6 +90,7 @@ pub fn wanted(bindings: &[(Hotkey, Action)]) -> Vec<Wanted> {
             }
             Action::Screenshot => ("screenshot".into(), "Take screenshot".into()),
             Action::ToggleRecording => ("record".into(), "Start or stop recording".into()),
+            Action::ToggleMic => ("mute-mic".into(), "Mute/unmute microphone".into()),
         };
         let base = format!("{base}-{}", trigger.to_ascii_lowercase().replace('+', "-"));
         let mut id = base.clone();

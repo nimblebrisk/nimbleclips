@@ -41,6 +41,7 @@ USAGE:
     nimbleclips save [SECONDS]  save a clip from the running app (default length if omitted)
     nimbleclips screenshot      take a screenshot
     nimbleclips record          start or stop a full recording
+    nimbleclips mute-mic        mute or unmute the microphone
     nimbleclips show            bring the window to the front
     nimbleclips doctor          check that everything needed is installed
 

@@ -184,6 +184,8 @@ pub enum Action {
     },
     Screenshot,
     ToggleRecording,
+    /// Turn the microphone on or off for subsequent saves.
+    ToggleMic,
 }
 
 impl Action {
@@ -193,6 +195,7 @@ impl Action {
             Action::SaveClip { seconds } => format!("Save clip ({})", fmt_secs(seconds)),
             Action::Screenshot => "Screenshot".into(),
             Action::ToggleRecording => "Start/stop recording".into(),
+            Action::ToggleMic => "Mute/unmute microphone".into(),
         }
     }
 }
@@ -254,6 +257,10 @@ pub struct Config {
     pub app_audio_tracks: Vec<String>,
     pub audio_codec: AudioCodec,
     pub audio_bitrate_kbps: u32,
+    /// When on, the microphone track is silenced on anything saved from now on.
+    pub mic_muted: bool,
+    /// When on, steady background noise is reduced on the microphone track when saving.
+    pub noise_suppression: bool,
 
     // Hotkeys
     pub hotkeys: Vec<Bind>,
@@ -322,6 +329,8 @@ impl Default for Config {
             app_audio_tracks: Vec::new(),
             audio_codec: AudioCodec::Aac,
             audio_bitrate_kbps: 160,
+            mic_muted: false,
+            noise_suppression: false,
             hotkeys: vec![
                 Bind { hotkey: "F8".into(), action: Action::SaveClip { seconds: 0 } },
                 Bind { hotkey: "F9".into(), action: Action::ToggleRecording },

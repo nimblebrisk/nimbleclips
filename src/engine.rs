@@ -21,6 +21,8 @@ pub enum Cmd {
     SaveClip(u32),
     Screenshot,
     ToggleRecording,
+    /// Flip the microphone-muted setting.
+    ToggleMic,
     StartBuffer,
     StopBuffer,
     /// Restart the backend with the current config.
@@ -215,6 +217,7 @@ impl Engine {
             Cmd::SaveClip(secs) => self.save_clip(secs),
             Cmd::Screenshot => self.screenshot(),
             Cmd::ToggleRecording => self.toggle_recording(),
+            Cmd::ToggleMic => self.toggle_mic(),
             Cmd::StartBuffer | Cmd::Restart => {
                 self.failures.clear();
                 self.start();
@@ -379,8 +382,18 @@ impl Engine {
             Ok(raw) => {
                 self.shared.log(format!("Saved {secs} s clip of {game} in {:.1} s", t.elapsed().as_secs_f32()));
                 let shared = self.shared.clone();
+                let process = cfg.mic_muted || cfg.noise_suppression;
                 std::thread::spawn(move || {
-                    if let Err(e) = library::finalize(&shared, &raw, MediaKind::Clip, game) {
+                    if process {
+                        library::spawn_save_processed(
+                            shared,
+                            raw,
+                            MediaKind::Clip,
+                            game,
+                            cfg.mic_muted,
+                            cfg.noise_suppression,
+                        );
+                    } else if let Err(e) = library::finalize(&shared, &raw, MediaKind::Clip, game) {
                         shared.error(format!("Could not store the clip: {e:#}"));
                     }
                 });
@@ -417,8 +430,18 @@ impl Engine {
                 Ok(raw) => {
                     self.shared.log("Recording stopped.");
                     let shared = self.shared.clone();
+                    let process = cfg.mic_muted || cfg.noise_suppression;
                     std::thread::spawn(move || {
-                        if let Err(e) = library::finalize(&shared, &raw, MediaKind::Recording, game) {
+                        if process {
+                            library::spawn_save_processed(
+                                shared,
+                                raw,
+                                MediaKind::Recording,
+                                game,
+                                cfg.mic_muted,
+                                cfg.noise_suppression,
+                            );
+                        } else if let Err(e) = library::finalize(&shared, &raw, MediaKind::Recording, game) {
                             shared.error(format!("Could not store the recording: {e:#}"));
                         }
                     });
@@ -438,6 +461,25 @@ impl Engine {
                 Err(e) => self.shared.error(format!("Starting the recording failed: {e:#}")),
             }
         }
+    }
+
+    /// Flip the microphone-muted setting and persist it. The effect applies to clips
+    /// and recordings saved from now on (the mic track is silenced at save time).
+    fn toggle_mic(&mut self) {
+        let mut cfg = self.shared.config.lock().unwrap().clone();
+        cfg.mic_muted = !cfg.mic_muted;
+        let on = cfg.mic_muted;
+        if let Err(e) = cfg.save() {
+            self.shared.error(format!("Could not save the microphone setting: {e:#}"));
+            return;
+        }
+        *self.shared.config.lock().unwrap() = cfg.clone();
+        let text = if on { "Microphone muted" } else { "Microphone on" };
+        self.shared.log(text.to_string());
+        if cfg.notifications {
+            util::notify("NimbleClips", text);
+        }
+        self.shared.repaint();
     }
 }
 

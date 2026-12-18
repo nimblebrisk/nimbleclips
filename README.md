@@ -35,7 +35,10 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
 - **Audio:** system audio and microphone, choice of device, mixed into one track
   or kept on separate tracks. Chosen apps (game, Discord, music…) can each have their
   own track, and compressing can keep the tracks or mix them. Turn **System audio**
-  off to record only the ticked apps (plus the microphone, if on).
+  off to record only the ticked apps (plus the microphone, if on). Toggle the mic on
+  and off with a hotkey (or `nimbleclips mute-mic`) and the microphone is silenced on
+  everything saved from then on; **Noise suppression** reduces steady background noise
+  on the microphone track when saving.
 - **Full recordings:** start/stop a normal recording with a hotkey.
 - **Screenshots:** a hotkey saves a PNG.
 - **Library:** thumbnails, filters (clips / recordings / screenshots / favorites),
@@ -52,13 +55,13 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
 - **Select several:** tick clips (or Ctrl-click, Shift-click, Ctrl+A) to favorite, move to
   another game, or delete them together.
 - **Editor:** trim (instantly at keyframes or frame-accurately), rename,
-  favorite, delete, and **compress to a size limit** (8/10/25/50 MB…) for
-  chat apps with upload limits.
+  favorite, delete, **export as GIF**, and **compress to a size limit** (8/10/25/50 MB…) for
+  chat apps with upload limits. Tick several clips and click **Merge** to join them into one.
 - **Storage limit:** optionally delete the oldest clips past N GB (favorites
   are kept).
 - Desktop notifications, launch at login, start minimized.
 - **CLI control:** `nimbleclips save`, `nimbleclips save 300`, `nimbleclips screenshot`,
-  `nimbleclips record`. Bind these in any desktop environment.
+  `nimbleclips record`, `nimbleclips mute-mic`. Bind these in any desktop environment.
 
 Everything is local: nothing is uploaded anywhere.
 

@@ -154,6 +154,7 @@ pub fn action_cmd(a: Action) -> Cmd {
         Action::SaveClip { seconds } => Cmd::SaveClip(seconds),
         Action::Screenshot => Cmd::Screenshot,
         Action::ToggleRecording => Cmd::ToggleRecording,
+        Action::ToggleMic => Cmd::ToggleMic,
     }
 }
 

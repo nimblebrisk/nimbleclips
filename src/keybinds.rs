@@ -72,6 +72,7 @@ fn args(action: Action) -> Vec<String> {
         Action::SaveClip { seconds } => vec!["save".into(), seconds.to_string()],
         Action::Screenshot => vec!["screenshot".into()],
         Action::ToggleRecording => vec!["record".into()],
+        Action::ToggleMic => vec!["mute-mic".into()],
     }
 }
 
@@ -118,6 +119,7 @@ pub fn snippet(desktop: Desktop, binds: &[Bind], program: &str) -> String {
                     Action::SaveClip { seconds } => format!("Save last {}", fmt_secs(seconds)),
                     Action::Screenshot => "Screenshot".into(),
                     Action::ToggleRecording => "Start/stop recording".into(),
+                    Action::ToggleMic => "Mute/unmute microphone".into(),
                 };
                 format!("{what}\n  key: {hk}\n  command: {command}")
             }

@@ -877,7 +877,7 @@ impl NimbleClipsApp {
         let mut games: Vec<String> = self.entries.iter().map(|e| e.game.clone()).filter(|g| !g.is_empty()).collect();
         games.sort_by_key(|g| g.to_lowercase());
         games.dedup();
-        let (mut favorite, mut delete, mut clear) = (false, false, false);
+        let (mut favorite, mut delete, mut clear, mut merge) = (false, false, false, false);
         let mut set_game = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} selected · {}", chosen.len(), util::human_size(size))).strong());
@@ -897,6 +897,8 @@ impl NimbleClipsApp {
             if ui.add_enabled(!typed.is_empty(), egui::Button::new("Move")).clicked() {
                 set_game = Some(typed.to_string());
             }
+            merge = chosen.len() >= 2
+                && ui.button("Merge").on_hover_text("Join the selected clips into one file.").clicked();
             let label = if self.confirm_bulk_delete {
                 format!("Click again to delete {} permanently", chosen.len())
             } else {
@@ -915,10 +917,19 @@ impl NimbleClipsApp {
             self.confirm_bulk_delete = false;
             return;
         }
-        if !(favorite || delete || set_game.is_some()) {
+        if !(favorite || delete || set_game.is_some() || merge) {
             return;
         }
         let paths: Vec<PathBuf> = chosen.iter().map(|e| e.path.clone()).collect();
+        if merge {
+            let game = chosen.first().map(|e| e.game.clone()).unwrap_or_default();
+            library::spawn_merge(self.shared.clone(), paths.clone(), game);
+            self.picked.clear();
+            self.bulk_game.clear();
+            self.confirm_bulk_delete = false;
+            self.rescan();
+            return;
+        }
         // An open file can't be moved or deleted on Windows.
         if (delete || set_game.is_some()) && self.editor.as_ref().is_some_and(|ed| self.picked.contains(&ed.path)) {
             self.editor = None;
@@ -1245,6 +1256,15 @@ impl NimbleClipsApp {
                         );
                     }
                 });
+                if matches!(ed.kind, MediaKind::Clip | MediaKind::Recording) {
+                    if ui
+                        .button("Export as GIF")
+                        .on_hover_text("Two-pass ffmpeg palette, saved next to the clip.")
+                        .clicked()
+                    {
+                        library::spawn_gif(shared.clone(), ed.path.clone());
+                    }
+                }
             }
 
             ui.separator();
@@ -1726,6 +1746,18 @@ impl NimbleClipsApp {
                 theme::row(ui, "Input device", "", |ui| {
                     choice_combo(ui, "mic", &mut c.mic_device, sys.map(|s| s.inputs.as_slice()));
                 });
+                theme::switch_row(
+                    ui,
+                    "Mute microphone",
+                    "Silences the mic on clips and recordings saved from now on",
+                    &mut c.mic_muted,
+                );
+                theme::switch_row(
+                    ui,
+                    "Noise suppression",
+                    "Reduces steady background noise on the mic track when saving",
+                    &mut c.noise_suppression,
+                );
             }
             theme::divider(ui);
             theme::switch_row(
@@ -1834,6 +1866,7 @@ impl NimbleClipsApp {
                             }
                             ui.selectable_value(&mut b.action, Action::Screenshot, "Screenshot");
                             ui.selectable_value(&mut b.action, Action::ToggleRecording, "Start/stop recording");
+                            ui.selectable_value(&mut b.action, Action::ToggleMic, "Mute microphone");
                         });
                     if let Action::SaveClip { seconds } = &mut b.action {
                         let mut custom = *seconds != 0;

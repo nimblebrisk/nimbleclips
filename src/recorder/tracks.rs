@@ -62,6 +62,11 @@ pub fn names(cfg: &Config) -> Vec<String> {
         .collect()
 }
 
+/// The index of the track that carries the microphone, if the mic is on.
+pub fn mic_track_index(cfg: &Config) -> Option<usize> {
+    plan(cfg).iter().position(|track| track.iter().any(|s| matches!(s, Source::Mic)))
+}
+
 /// The `-a` argument of gpu-screen-recorder for each track.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn gsr_args(cfg: &Config) -> Vec<String> {
