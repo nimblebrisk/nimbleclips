@@ -18,19 +18,26 @@ const LANE: f32 = 30.0;
 const REACH: f32 = 9.0;
 
 /// Loudness over time for every track, filled in from a background thread.
+/// `window` is the visible part of the clip in seconds; `None` means the whole clip.
 pub struct Waveforms {
+    path: PathBuf,
+    duration: f64,
     tracks: Arc<Mutex<Vec<Vec<f32>>>>,
     cancel: Arc<AtomicBool>,
+    window: Mutex<Option<(f64, f64)>>,
 }
 
 impl Waveforms {
-    pub fn load(path: &Path, duration: f64, count: usize, ctx: egui::Context) -> Waveforms {
+    pub fn load(path: &Path, duration: f64, window: Option<(f64, f64)>, count: usize, ctx: egui::Context) -> Waveforms {
         let tracks = Arc::new(Mutex::new(vec![Vec::new(); count]));
         let cancel = Arc::new(AtomicBool::new(false));
+        let window = Mutex::new(window);
         let (path, out, stop): (PathBuf, _, _) = (path.into(), tracks.clone(), cancel.clone());
+        let path_clone = path.clone();
+        let (ws, we) = *window.lock().unwrap().as_ref().unwrap_or(&(0.0, duration));
         std::thread::spawn(move || {
             for i in 0..count {
-                let peaks = peaks(&path, i, duration, &stop);
+                let peaks = peaks(&path_clone, i, ws, we, &stop);
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -38,27 +45,60 @@ impl Waveforms {
                 ctx.request_repaint();
             }
         });
-        Waveforms { tracks, cancel }
+        Waveforms { path, duration, tracks, cancel, window }
+    }
+
+    /// Re-decode when the visible window changes so the zoom stays sharp.
+    pub fn set_window(&mut self, window: Option<(f64, f64)>) {
+        let mut current = self.window.lock().unwrap();
+        if *current == window {
+            return;
+        }
+        *current = window;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let old = std::mem::replace(&mut self.cancel, cancel);
+        old.store(true, Ordering::Relaxed);
+        let (ws, we) = window.unwrap_or((0.0, self.duration));
+        let mut tracks = self.tracks.lock().unwrap();
+        for t in tracks.iter_mut() {
+            t.clear();
+        }
+        let count = tracks.len();
+        let (path, out, stop): (PathBuf, _, _) = (self.path.clone(), self.tracks.clone(), self.cancel.clone());
+        drop(tracks);
+        std::thread::spawn(move || {
+            for i in 0..count {
+                let peaks = peaks(&path, i, ws, we, &stop);
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                out.lock().unwrap()[i] = peaks;
+            }
+        });
     }
 }
 
-impl Drop for Waveforms {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-/// The loudest sample (0 to 1) in each of `COLUMNS` equal slices of one audio track.
-fn peaks(path: &Path, track: usize, duration: f64, cancel: &AtomicBool) -> Vec<f32> {
+/// The loudest sample (0 to 1) in each of `COLUMNS` equal slices of `[t_start, t_end]`.
+fn peaks(path: &Path, track: usize, t_start: f64, t_end: f64, cancel: &AtomicBool) -> Vec<f32> {
     let mut cmd = util::command("ffmpeg");
-    cmd.args(["-nostdin", "-v", "error", "-i"]).arg(path);
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-ss",
+        &format!("{t_start:.3}"),
+        "-t",
+        &format!("{:.3}", t_end - t_start),
+        "-i",
+    ])
+    .arg(path);
     cmd.args(["-map", &format!("0:a:{track}"), "-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "pipe:1"]);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     util::die_with_parent(&mut cmd);
     let Ok(mut child) = cmd.spawn() else { return Vec::new() };
     util::attach_to_job(&child);
     let mut out = vec![0.0f32; COLUMNS];
-    let total = (duration * RATE).max(1.0);
+    let total = ((t_end - t_start) * RATE).max(1.0);
     if let Some(mut pipe) = child.stdout.take() {
         let mut buf = [0u8; 16384];
         let mut sample = 0usize;
@@ -114,17 +154,20 @@ pub struct View<'a> {
     pub volumes: &'a [f32],
 }
 
-/// Draws the bar. While it is held, returns what is being moved and to what time.
-/// `grab` remembers what the press took hold of.
-pub fn show(ui: &mut Ui, view: View, grab: &mut Option<Grab>) -> Option<(Grab, f64)> {
+/// Draws the bar over `window` (`None` = whole clip). While it is held, returns what
+/// is being moved and to what time. `grab` remembers what the press took hold of.
+/// Dragging a handle past a window edge pans the window along with it.
+pub fn show(ui: &mut Ui, view: View, window: &mut Option<(f64, f64)>, grab: &mut Option<Grab>) -> Option<(Grab, f64)> {
     let tracks = view.waveforms.tracks.lock().unwrap();
     let lanes = tracks.len().max(1);
     let size = Vec2::new(ui.available_width(), LANE * lanes as f32 + 4.0);
     let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     // Room at both ends so the handles are not cut off.
     let rect = outer.shrink2(Vec2::new(6.0, 0.0));
-    let x_of = |t: f64| rect.left() + (t / view.duration).clamp(0.0, 1.0) as f32 * rect.width();
-    let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * view.duration;
+    let (ws, we) = window.unwrap_or((0.0, view.duration));
+    let span = (we - ws).max(0.01);
+    let x_of = |t: f64| rect.left() + ((t - ws) / span).clamp(0.0, 1.0) as f32 * rect.width();
+    let t_of = |x: f32| ws + ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * span;
     let (start_x, end_x) = (x_of(view.start), x_of(view.end));
 
     let painter = ui.painter_at(outer);
@@ -183,6 +226,25 @@ pub fn show(ui: &mut Ui, view: View, grab: &mut Option<Grab>) -> Option<(Grab, f
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
         pick(origin.x, start_x, end_x)
     });
+    // Drag a handle past a window edge and the window pans along with it.
+    if response.dragged() {
+        let delta_t = (response.drag_delta().x / rect.width() * span as f32) as f64;
+        match held {
+            Grab::Start if ws > 0.0 && view.start <= ws + 0.75 => {
+                let mut nws = (ws + delta_t).max(0.0);
+                let nwe = (nws + span).min(view.duration);
+                nws = (nwe - span).max(0.0);
+                *window = Some((nws, nwe));
+            }
+            Grab::End if we < view.duration && view.end >= we - 0.75 => {
+                let mut nwe = (we + delta_t).min(view.duration);
+                let nws = (nwe - span).max(0.0);
+                nwe = (nws + span).min(view.duration);
+                *window = Some((nws, nwe));
+            }
+            _ => {}
+        }
+    }
     Some((held, t_of(pointer.x)))
 }
 
@@ -217,7 +279,7 @@ mod tests {
             &file.to_string_lossy(),
         ])
         .unwrap();
-        let p = peaks(&file, 0, 2.0, &AtomicBool::new(false));
+        let p = peaks(&file, 0, 0.0, 2.0, &AtomicBool::new(false));
         let loudest = |r: std::ops::Range<usize>| p[r].iter().fold(0.0f32, |a, b| a.max(*b));
         let (quiet, loud) = (loudest(0..COLUMNS / 3), loudest(COLUMNS * 2 / 3..COLUMNS));
         assert!(quiet > 0.0 && loud > quiet * 10.0, "{quiet} {loud}");
@@ -228,7 +290,7 @@ mod tests {
     #[test]
     fn dragging_and_clicking() {
         let ctx = egui::Context::default();
-        let waveforms = Waveforms::load(Path::new("unused"), 10.0, 0, ctx.clone());
+        let waveforms = Waveforms::load(Path::new("unused"), 10.0, None, 0, ctx.clone());
         let mut grab = None;
         let mut time = 0.0;
         let mut frame = |events: Vec<egui::Event>| {
@@ -252,7 +314,7 @@ mod tests {
                 };
                 let at = ui.cursor().min;
                 let width = ui.available_width();
-                got = show(ui, view, &mut grab).map(|(g, t)| (g, t, at, width));
+                got = show(ui, view, &mut None, &mut grab).map(|(g, t)| (g, t, at, width));
             });
             // Nothing is drawn here, so the font texture goes unused.
             output.textures_delta.clear();

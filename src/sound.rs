@@ -117,11 +117,20 @@ fn import_range_in(src: &Path, start: f64, dur: f64, dir: &Path) -> Result<PathB
     Ok(dest)
 }
 
-/// Decode `src` to mono PCM at 8 kHz and return `buckets` peak values in 0..=1.
-pub fn decode_peaks(src: &Path, buckets: usize) -> Result<Vec<f32>> {
+/// Decode `[t_start, t_end]` of `src` to mono PCM at 8 kHz and return `buckets` peak values in 0..=1.
+pub fn decode_peaks(src: &Path, t_start: f64, t_end: f64, buckets: usize) -> Result<Vec<f32>> {
     let buckets = buckets.max(1);
     let out = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{t_start:.3}"),
+            "-t",
+            &format!("{:.3}", t_end - t_start),
+            "-i",
+        ])
         .arg(src)
         .args(["-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"])
         .output()
@@ -318,7 +327,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("tone.mp3");
         util::ffmpeg(&["-f", "lavfi", "-i", "sine=f=440:d=1", "-y", &src.to_string_lossy()]).unwrap();
-        let peaks = decode_peaks(&src, 1024).unwrap();
+        let peaks = decode_peaks(&src, 0.0, 1.0, 1024).unwrap();
         assert_eq!(peaks.len(), 1024);
         assert!(peaks.iter().all(|p| (0.0..=1.0).contains(p)));
         assert!(peaks.iter().any(|p| *p > 0.9), "a full-scale sine decodes near full scale");

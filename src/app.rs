@@ -90,6 +90,8 @@ struct Editor {
     info: Option<MediaInfo>,
     start: f64,
     end: f64,
+    /// Visible part of the clip on the timeline, in seconds; `None` means the whole clip.
+    window: Option<(f64, f64)>,
     precise: bool,
     target_mb: f64,
     keep_tracks: bool,
@@ -123,6 +125,8 @@ struct SoundTrim {
     duration: f64,
     peaks: Vec<f32>,
     loading: bool,
+    /// Visible part of the file on the waveform, in seconds; `None` means the whole file.
+    window: Option<(f64, f64)>,
     start: f64,
     end: f64,
 }
@@ -465,7 +469,7 @@ impl NimbleClipsApp {
             .as_ref()
             .filter(|i| i.duration > 0.0)
             .map(|i| Player::new(&e.path, i.duration, i.width, i.height, i.fps, i.audio_streams));
-        let waveforms = Waveforms::load(&e.path, dur, tracks, ctx.clone());
+        let waveforms = Waveforms::load(&e.path, dur, None, tracks, ctx.clone());
         self.editor = Some(Editor {
             waveforms,
             grab: None,
@@ -480,6 +484,7 @@ impl NimbleClipsApp {
             kind: e.kind,
             start: 0.0,
             end: dur,
+            window: None,
             precise: false,
             target_mb: 10.0,
             keep_tracks: false,
@@ -1031,6 +1036,48 @@ impl NimbleClipsApp {
             ui.label(RichText::new(line.join(" · ")).weak());
             ui.add_space(6.0);
 
+            ui.label(RichText::new(line.join(" · ")).weak());
+            ui.add_space(6.0);
+
+            // Zoom: a visible window of seconds, pannable while dragging a handle.
+            let dur = ed.info.as_ref().map(|i| i.duration).unwrap_or(0.0);
+            let span = ed.window.map(|(a, b)| b - a);
+            let mid = (ed.start + ed.end) / 2.0;
+            let window_for = |span: f64| {
+                if dur <= span {
+                    None
+                } else {
+                    let ws = (mid - span / 2.0).clamp(0.0, dur - span);
+                    Some((ws, (ws + span).min(dur)))
+                }
+            };
+            ui.label(RichText::new("Zoom").small().color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                let whole_selected = ed.window.is_none();
+                let whole = egui::Button::new(RichText::new("Whole clip").color(if whole_selected {
+                    Color32::WHITE
+                } else {
+                    MUTED
+                }))
+                .fill(if whole_selected { ACCENT } else { Color32::TRANSPARENT })
+                .stroke(egui::Stroke::NONE);
+                if ui.add(whole).clicked() {
+                    ed.window = None;
+                }
+                for secs in [5.0, 10.0, 30.0, 60.0] {
+                    let selected = span.map(|s| (s - secs).abs() < 0.01).unwrap_or(false);
+                    let label = format!("{secs:.0} s");
+                    let button =
+                        egui::Button::new(RichText::new(&label).color(if selected { Color32::WHITE } else { MUTED }))
+                            .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                            .stroke(egui::Stroke::NONE);
+                    if ui.add(button).clicked() {
+                        ed.window = window_for(secs);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+
             let width = ui.available_width();
             if let Some(player) = ed.player.as_mut() {
                 if let Some(rgba) = player.update() {
@@ -1077,6 +1124,7 @@ impl NimbleClipsApp {
             });
             if let Some(player) = ed.player.as_mut() {
                 let dur = player.duration;
+                ed.waveforms.set_window(ed.window);
                 let view = timeline::View {
                     duration: dur,
                     start: ed.start,
@@ -1086,7 +1134,7 @@ impl NimbleClipsApp {
                     names: &ed.track_names,
                     volumes: &player.volumes,
                 };
-                let moved = timeline::show(ui, view, &mut ed.grab);
+                let moved = timeline::show(ui, view, &mut ed.window, &mut ed.grab);
                 if let Some((part, t)) = moved {
                     let t = match part {
                         Grab::Start => {
@@ -1638,16 +1686,18 @@ impl NimbleClipsApp {
             duration: info.duration,
             peaks: Vec::new(),
             loading: true,
+            window: None,
             start: 0.0,
             end: info.duration,
         });
         std::thread::spawn(move || {
-            let res = crate::sound::decode_peaks(&path, 1024)
+            let res = crate::sound::decode_peaks(&path, 0.0, info.duration, 1024)
                 .map(|peaks| SoundTrim {
-                    src: path,
+                    src: path.clone(),
                     duration: info.duration,
                     peaks,
                     loading: false,
+                    window: None,
                     start: 0.0,
                     end: info.duration,
                 })
@@ -1677,14 +1727,15 @@ impl NimbleClipsApp {
             }
         }
 
-        let (dur, mut start, mut end, peaks, path, loading) = match &self.sound_trim {
-            Some(t) => (t.duration, t.start, t.end, t.peaks.clone(), t.src.clone(), t.loading),
+        let (dur, mut start, mut end, peaks, path, mut window, loading) = match &self.sound_trim {
+            Some(t) => (t.duration, t.start, t.end, t.peaks.clone(), t.src.clone(), t.window, t.loading),
             None => return,
         };
 
         let mut apply = false;
         let mut cancel = false;
         let mut play = false;
+        let mut new_window: Option<Option<(f64, f64)>> = None;
 
         if loading {
             egui::Window::new("Trim the notification sound")
@@ -1710,13 +1761,55 @@ impl NimbleClipsApp {
                 ui.label(RichText::new(format!("Trimming \"{}\" ({:.1} s total)", name, dur)).weak());
                 ui.add_space(4.0);
 
+                // Zoom presets, centred on the current selection.
+                let mid = (start + end) / 2.0;
+                let window_for = |span: f64| {
+                    if dur <= span {
+                        None
+                    } else {
+                        let ws = (mid - span / 2.0).clamp(0.0, dur - span);
+                        Some((ws, (ws + span).min(dur)))
+                    }
+                };
+                ui.label(RichText::new("Zoom").small().color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    let whole_selected = window.is_none();
+                    let whole = egui::Button::new(RichText::new("Whole").color(if whole_selected {
+                        Color32::WHITE
+                    } else {
+                        MUTED
+                    }))
+                    .fill(if whole_selected { ACCENT } else { Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::NONE);
+                    if ui.add(whole).clicked() {
+                        new_window = Some(None);
+                    }
+                    for secs in [5.0, 10.0, 30.0, 60.0] {
+                        let selected = window.map(|(a, b)| (b - a - secs).abs() < 0.01).unwrap_or(false);
+                        let label = format!("{secs:.0} s");
+                        let button = egui::Button::new(RichText::new(&label).color(if selected {
+                            Color32::WHITE
+                        } else {
+                            MUTED
+                        }))
+                        .fill(if selected { ACCENT } else { Color32::TRANSPARENT })
+                        .stroke(egui::Stroke::NONE);
+                        if ui.add(button).clicked() {
+                            new_window = Some(window_for(secs));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+
                 let (resp, painter) =
                     ui.allocate_painter(egui::Vec2::new(ui.available_width().min(700.0), 130.0), egui::Sense::DRAG);
                 let rect = resp.rect;
                 let center = rect.center().y;
                 let half = rect.height() * 0.35;
-                let x_of = |t: f64| rect.left() + (t / dur).clamp(0.0, 1.0) as f32 * rect.width();
-                let t_of = |x: f32| ((x - rect.left()) as f64 / rect.width() as f64 * dur).clamp(0.0, dur);
+                let (ws, we) = window.unwrap_or((0.0, dur));
+                let span = (we - ws).max(0.01);
+                let x_of = |t: f64| rect.left() + ((t - ws) / span).clamp(0.0, 1.0) as f32 * rect.width();
+                let t_of = |x: f32| ws + ((x - rect.left()) as f64 / rect.width() as f64 * span).clamp(0.0, dur);
 
                 let n = peaks.len().max(1);
                 let bar_w = (rect.width() / n as f32).max(1.0);
@@ -1811,6 +1904,22 @@ impl NimbleClipsApp {
                         }
                         start = start.clamp(0.0, dur - min_len);
                         end = end.clamp(start + min_len, dur);
+                        // Pan the window along when a handle reaches its edge.
+                        let margin: f32 = 12.0;
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            let delta_t = d.accum as f64 / rect.width() as f64 * span;
+                            if matches!(d.kind, SoundDrag::Start(_)) && p.x <= rect.left() + margin && ws > 0.0 {
+                                let mut nws = (ws + delta_t).max(0.0);
+                                let nwe = (nws + span).min(dur);
+                                nws = (nwe - span).max(0.0);
+                                window = Some((nws, nwe));
+                            } else if matches!(d.kind, SoundDrag::End(_)) && p.x >= rect.right() - margin && we < dur {
+                                let mut nwe = (we + delta_t).min(dur);
+                                let nws = (nwe - span).max(0.0);
+                                nwe = (nws + span).min(dur);
+                                window = Some((nws, nwe));
+                            }
+                        }
                     }
                 }
 
@@ -1858,9 +1967,34 @@ impl NimbleClipsApp {
             self.sound_trim = None;
             self.sound_drag = None;
         }
-        if let Some(t) = self.sound_trim.as_mut() {
+        if let Some(w) = new_window {
+            if let Some(t) = self.sound_trim.as_mut() {
+                t.window = w;
+                t.loading = true;
+                t.peaks.clear();
+            }
+            let path = path.clone();
+            let (ws, we) = w.unwrap_or((0.0, dur));
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.sound_decode = Some(rx);
+            std::thread::spawn(move || {
+                let res = crate::sound::decode_peaks(&path, ws, we, 1024)
+                    .map(|peaks| SoundTrim {
+                        src: path,
+                        duration: dur,
+                        peaks,
+                        loading: false,
+                        window: w,
+                        start: 0.0,
+                        end: dur,
+                    })
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+        } else if let Some(t) = self.sound_trim.as_mut() {
             t.start = start;
             t.end = end;
+            t.window = window;
         }
     }
 
