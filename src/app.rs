@@ -22,7 +22,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -121,7 +121,22 @@ struct Editor {
 struct SoundTrim {
     src: PathBuf,
     duration: f64,
-    max: f32,
+    peaks: Vec<f32>,
+    loading: bool,
+    start: f64,
+    end: f64,
+}
+
+enum SoundDrag {
+    Start(f64),
+    End(f64),
+    Move { press_t: f64, offset: f64 },
+    New(f64),
+}
+
+struct SoundDragState {
+    kind: SoundDrag,
+    accum: f32,
 }
 
 pub struct NimbleClipsApp {
@@ -170,6 +185,8 @@ pub struct NimbleClipsApp {
     start_minimized: bool,
     /// Pending notification-sound trim, shown as a small modal.
     sound_trim: Option<SoundTrim>,
+    sound_decode: Option<Receiver<Result<SoundTrim, String>>>,
+    sound_drag: Option<SoundDragState>,
 }
 
 impl NimbleClipsApp {
@@ -235,6 +252,8 @@ impl NimbleClipsApp {
             expanded: false,
             first_frame: true,
             sound_trim: None,
+            sound_decode: None,
+            sound_drag: None,
         };
         app.refresh_sysinfo();
         app
@@ -1566,7 +1585,7 @@ impl NimbleClipsApp {
                 theme::row(
                     ui,
                     "Notification sound",
-                    "Plays when a clip is saved. Pick a file and keep it short.",
+                    "Plays when a clip is saved. Pick a file and drag the waveform to trim it.",
                     |ui| {
                         let name = match &self.cfg.notification_sound {
                             Some(p) => Path::new(p)
@@ -1612,41 +1631,220 @@ impl NimbleClipsApp {
             self.toast("Could not read that file.", true);
             return;
         }
-        self.sound_trim = Some(SoundTrim { src: path, duration: info.duration, max: info.duration.min(5.0) as f32 });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sound_decode = Some(rx);
+        self.sound_trim = Some(SoundTrim {
+            src: path.clone(),
+            duration: info.duration,
+            peaks: Vec::new(),
+            loading: true,
+            start: 0.0,
+            end: info.duration,
+        });
+        std::thread::spawn(move || {
+            let res = crate::sound::decode_peaks(&path, 1024)
+                .map(|peaks| SoundTrim {
+                    src: path,
+                    duration: info.duration,
+                    peaks,
+                    loading: false,
+                    start: 0.0,
+                    end: info.duration,
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
     }
 
-    /// Ask how much of the picked file to keep, then trim and save it as the
-    /// notification sound. Shown over any settings page.
+    /// Waveform trimmer for the picked notification sound, shown over any settings page.
     fn sound_trim_modal(&mut self, ui: &mut egui::Ui) {
-        let Some(trim) = &self.sound_trim else {
-            return;
+        // Poll the decode worker so the waveform fills in without blocking the UI.
+        if let Some(rx) = self.sound_decode.take() {
+            match rx.try_recv() {
+                Ok(Ok(mut trim)) => {
+                    if let Some(cur) = &self.sound_trim {
+                        trim.start = cur.start;
+                        trim.end = cur.end;
+                    }
+                    self.sound_trim = Some(trim);
+                }
+                Ok(Err(e)) => {
+                    self.toast(format!("Could not read that file: {e}"), true);
+                    self.sound_trim = None;
+                }
+                Err(TryRecvError::Empty) => self.sound_decode = Some(rx),
+                Err(TryRecvError::Disconnected) => self.sound_decode = None,
+            }
+        }
+
+        let (dur, mut start, mut end, peaks, path, loading) = match &self.sound_trim {
+            Some(t) => (t.duration, t.start, t.end, t.peaks.clone(), t.src.clone(), t.loading),
+            None => return,
         };
-        let mut keep = trim.duration.min(trim.max as f64) as f32;
-        let mut done = false;
+
+        let mut apply = false;
         let mut cancel = false;
+        let mut play = false;
+
+        if loading {
+            egui::Window::new("Trim the notification sound")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui, |ui| {
+                    ui.spacing();
+                    ui.add(egui::Spinner::new());
+                    ui.label("Decoding the waveform…");
+                });
+            return;
+        }
+
+        let peaks: &[f32] = &peaks;
+
         egui::Window::new("Trim the notification sound")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ui, |ui| {
+                let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                ui.label(RichText::new(format!("Trimming \"{}\" ({:.1} s total)", name, dur)).weak());
+                ui.add_space(4.0);
+
+                let (resp, painter) =
+                    ui.allocate_painter(egui::Vec2::new(ui.available_width().min(700.0), 130.0), egui::Sense::DRAG);
+                let rect = resp.rect;
+                let center = rect.center().y;
+                let half = rect.height() * 0.35;
+                let x_of = |t: f64| rect.left() + (t / dur).clamp(0.0, 1.0) as f32 * rect.width();
+                let t_of = |x: f32| ((x - rect.left()) as f64 / rect.width() as f64 * dur).clamp(0.0, dur);
+
+                let n = peaks.len().max(1);
+                let bar_w = (rect.width() / n as f32).max(1.0);
+                let sel_l = x_of(start);
+                let sel_r = x_of(end);
+                painter.rect_filled(rect, 4.0, theme::BAR);
+                for i in 0..n {
+                    let x = rect.left() + (i as f32 + 0.5) * bar_w;
+                    let h = peaks[i] * half;
+                    let inside = x >= sel_l && x <= sel_r;
+                    let color = if inside { theme::ACCENT } else { theme::MUTED.gamma_multiply(0.5) };
+                    painter.rect_filled(
+                        egui::Rect {
+                            min: egui::Pos2::new(x - bar_w * 0.5, center - h),
+                            max: egui::Pos2::new(x + bar_w * 0.5, center + h),
+                        },
+                        0.0,
+                        color,
+                    );
+                }
+                for t in [start, end] {
+                    let gx = x_of(t);
+                    painter.line_segment(
+                        [egui::Pos2::new(gx, center - half * 1.1), egui::Pos2::new(gx, center + half * 1.1)],
+                        egui::Stroke::new(2.5, theme::ACCENT),
+                    );
+                    painter.rect_filled(
+                        egui::Rect {
+                            min: egui::Pos2::new(gx - 4.5, center - 4.5),
+                            max: egui::Pos2::new(gx + 4.5, center + 4.5),
+                        },
+                        2.0,
+                        theme::ACCENT,
+                    );
+                }
+
+                if resp.drag_started() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let t = t_of(p.x);
+                        let kind = if (p.x - x_of(start)).abs() <= 6.0 {
+                            SoundDrag::Start(t)
+                        } else if (p.x - x_of(end)).abs() <= 6.0 {
+                            SoundDrag::End(t)
+                        } else if t >= start && t <= end {
+                            SoundDrag::Move { press_t: t, offset: t - start }
+                        } else {
+                            SoundDrag::New(t)
+                        };
+                        self.sound_drag = Some(SoundDragState { kind, accum: 0.0 });
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.sound_drag = None;
+                }
+                if let Some(d) = &mut self.sound_drag {
+                    if resp.dragged() {
+                        d.accum += resp.drag_delta().x;
+                        let press_t = match d.kind {
+                            SoundDrag::Start(t) | SoundDrag::End(t) | SoundDrag::New(t) => t,
+                            SoundDrag::Move { press_t, .. } => press_t,
+                        };
+                        let t = t_of(x_of(press_t) + d.accum);
+                        let min_len = 0.25;
+                        match d.kind {
+                            SoundDrag::Start(_) => {
+                                start = t.clamp(0.0, (end - min_len).max(0.0));
+                            }
+                            SoundDrag::End(_) => {
+                                end = t.clamp(start + min_len, dur);
+                            }
+                            SoundDrag::Move { offset, .. } => {
+                                let len = end - start;
+                                start = (t - offset).clamp(0.0, dur - len);
+                                end = start + len;
+                            }
+                            SoundDrag::New(anchor) => {
+                                let (mut a, mut b) = if t >= anchor { (anchor, t) } else { (t, anchor) };
+                                if b - a < min_len {
+                                    if t >= anchor {
+                                        b = (a + min_len).min(dur);
+                                    } else {
+                                        a = (b - min_len).max(0.0);
+                                    }
+                                }
+                                start = a.clamp(0.0, dur);
+                                end = b.clamp(0.0, dur);
+                                if end - start < min_len {
+                                    end = (start + min_len).min(dur);
+                                    start = (end - min_len).max(0.0);
+                                }
+                            }
+                        }
+                        start = start.clamp(0.0, dur - min_len);
+                        end = end.clamp(start + min_len, dur);
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(format!("Start {:.1} s   End {:.1} s   Length {:.1} s", start, end, end - start));
+                ui.add_space(2.0);
                 ui.label(
-                    RichText::new(format!(
-                        "Keep how much of \"{}\"? The rest is cut and the end fades out so it doesn't click.",
-                        trim.src.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-                    ))
-                    .weak(),
+                    RichText::new("Drag the edges or across the waveform. Play to preview.")
+                        .small()
+                        .color(theme::MUTED),
                 );
                 ui.add_space(6.0);
-                ui.add(egui::Slider::new(&mut keep, 0.25..=trim.max).suffix(" s"));
-                ui.label(format!("That makes a {:.1}-second clip.", keep));
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    done = ui.button("Trim & use").clicked();
-                    cancel = ui.button("Cancel").clicked();
+                    play = ui.button("Play selection").clicked();
+                    if ui.button("Reset").clicked() {
+                        start = 0.0;
+                        end = dur;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    apply = ui.add(theme::primary("Trim & use")).clicked();
                 });
             });
-        if done {
-            match crate::sound::import_sound(&trim.src, keep as f32) {
+
+        if play {
+            crate::sound::play_range(&path, start, end - start, self.cfg.sound_volume);
+        }
+        if cancel {
+            self.sound_trim = None;
+            self.sound_drag = None;
+        }
+        if apply {
+            match crate::sound::import_range(&path, start, end - start) {
                 Ok(path) => {
                     self.cfg.notification_sound = Some(path.to_string_lossy().into_owned());
                     if let Err(e) = self.cfg.save() {
@@ -1655,11 +1853,14 @@ impl NimbleClipsApp {
                     *self.shared.config.lock().unwrap() = self.cfg.clone();
                     self.toast("Notification sound set", false);
                 }
-                Err(e) => self.toast(format!("Could not import the sound: {e:#}"), true),
+                Err(e) => self.toast(format!("Could not trim the sound: {e:#}"), true),
             }
             self.sound_trim = None;
-        } else if cancel {
-            self.sound_trim = None;
+            self.sound_drag = None;
+        }
+        if let Some(t) = self.sound_trim.as_mut() {
+            t.start = start;
+            t.end = end;
         }
     }
 
