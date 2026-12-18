@@ -149,11 +149,13 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Draw a soft neon glow around `rect` using `color`.
-pub fn neon_glow(painter: &egui::Painter, rect: Rect, color: Color32, spread: f32) {
+/// Draw a soft neon glow around `inner` that stays inside `inner`'s bounds: the glow
+/// expands outward from `inner`, so the caller must give `inner` padding inside its
+/// clip rect (e.g. shrink the widget rect before passing it).
+pub fn neon_glow(painter: &egui::Painter, inner: Rect, color: Color32, spread: f32) {
     let mut alpha = 110u8;
     let mut width = 1.0f32;
-    let mut r = rect;
+    let mut r = inner;
     for _ in 0..4 {
         r = r.expand(spread * 0.35);
         let glow = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], alpha);
@@ -182,14 +184,12 @@ pub fn bar() -> Frame {
 pub fn section(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
     ui.add_space(6.0);
     ui.label(RichText::new(title.to_uppercase()).small().strong().color(MUTED));
-    let rect = ui.available_rect_before_wrap();
-    let glow = rect.expand(8.0);
-    let glow_color = Color32::from_rgba_unmultiplied(accent(ui)[0], accent(ui)[1], accent(ui)[2], 22);
-    ui.painter().rect_filled(glow, RADIUS as f32, glow_color);
-    card().show(ui, |ui| {
+    let card_response = card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         contents(ui);
     });
+    let glow = card_response.response.rect.shrink(6.0);
+    neon_glow(ui.painter(), glow, accent(ui), 3.0);
     ui.add_space(6.0);
 }
 
@@ -230,7 +230,8 @@ pub fn divider(ui: &mut Ui) {
 
 /// An on/off switch that glows with the accent when on.
 pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::click());
+    // Outer rect has padding so the neon glow stays inside this widget's clip rect.
+    let (outer, mut response) = ui.allocate_exact_size(Vec2::new(56.0, 32.0), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -240,12 +241,13 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     let color = accent(ui);
     let off = if response.hovered() { CONTROL_HOVER } else { CONTROL };
     let fill = off.lerp_to_gamma(color, t);
-    ui.painter().rect_filled(rect, 12.0, fill);
+    let pill_rect = Rect::from_center_size(outer.center(), Vec2::new(44.0, 24.0));
+    ui.painter().rect_filled(pill_rect, 12.0, fill);
     if *on {
-        neon_glow(ui.painter(), rect, color, 6.0);
+        neon_glow(ui.painter(), outer.shrink(9.0), color, 6.0);
     }
-    let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 9.0, Color32::WHITE);
+    let x = egui::lerp((pill_rect.left() + 12.0)..=(pill_rect.right() - 12.0), t);
+    ui.painter().circle_filled(egui::pos2(x, pill_rect.center().y), 9.0, Color32::WHITE);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -291,7 +293,9 @@ pub fn primary(ui: &Ui, text: impl Into<String>) -> egui::Button<'static> {
 /// An entry in a sidebar list, with an optional count on the right.
 pub fn nav_item(ui: &mut Ui, selected: bool, label: &str, count: Option<usize>) -> Response {
     let color = accent(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    // Extra height so the neon glow stays inside this item's clip rect instead of
+    // being cut off at the edges or bleeding into neighbouring rows.
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
     let fill = match (selected, response.hovered()) {
         (true, _) => color.gamma_multiply(0.18),
         (false, true) => CARD_HOVER,
@@ -300,7 +304,7 @@ pub fn nav_item(ui: &mut Ui, selected: bool, label: &str, count: Option<usize>) 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 8.0, fill);
     if selected {
-        neon_glow(&painter, rect.shrink(2.0), color, 5.0);
+        neon_glow(&painter, rect.shrink(8.0), color, 5.0);
         let mark = egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 10.0), Vec2::new(3.0, 14.0));
         painter.rect_filled(mark, 2.0, color);
     }
