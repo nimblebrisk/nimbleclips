@@ -1,6 +1,6 @@
 # Maintainer: nimblebrisk <367744697+nimblebrisk@users.noreply.github.com>
 pkgname=nimbleclips-bin
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="Lightweight game and desktop clipping with instant replay"
 arch=('x86_64')
@@ -14,7 +14,7 @@ provides=('nimbleclips')
 conflicts=('nimbleclips')
 options=('!debug' '!strip')
 source=("nimbleclips-$pkgver.tar.gz::$url/releases/download/v$pkgver/nimbleclips-linux-x86_64.tar.gz")
-sha256sums=('572a01ed2ff58b36f9f92de50e4daa414ab5070cdb5026f61b6a61d0eac597d7')
+sha256sums=('67aee6139ba4f4f4f868f7f301b89850f2c65df4abefaf661a5c8d8e22dc5075')
 
 package() {
     local id=io.github.nimblebrisk.nimbleclips
