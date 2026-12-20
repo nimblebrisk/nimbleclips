@@ -439,14 +439,19 @@ impl NimbleClipsApp {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     self.toast(format!("{} saved: {name}", kind.noun()), false);
                 }
-                Event::CatboxUploadFinished { path, result } => {
+                Event::ShareUploadFinished { path, destination, result } => {
                     self.uploading.lock().unwrap().remove(&path);
                     match result {
                         Ok(url) => match util::copy_text_to_clipboard(&url) {
-                            Ok(()) => self.toast("Uploaded to Catbox. Link copied to clipboard.", false),
-                            Err(e) => self.toast(format!("Uploaded to Catbox: {url} (could not copy link: {e:#})"), true),
+                            Ok(()) => {
+                                self.toast(format!("Uploaded to {}. Link copied to clipboard.", destination.label()), false)
+                            }
+                            Err(e) => self.toast(
+                                format!("Uploaded to {}: {url} (could not copy link: {e:#})", destination.label()),
+                                true,
+                            ),
                         },
-                        Err(e) => self.toast(format!("Catbox upload failed: {e}"), true),
+                        Err(e) => self.toast(format!("{} upload failed: {e}", destination.label()), true),
                     }
                 }
                 Event::Error(msg) => self.toast(msg, true),
@@ -1283,7 +1288,7 @@ impl NimbleClipsApp {
         let mut rescan = false;
         let mut replaced = false;
         let mut copied: Option<anyhow::Result<()>> = None;
-        let mut start_upload: Option<PathBuf> = None;
+        let mut start_upload: Option<(PathBuf, crate::catbox::Destination)> = None;
         let mut preview_req: Option<f64> = None;
         let expanded = &mut self.expanded;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1505,8 +1510,27 @@ impl NimbleClipsApp {
                         "Uploads this clip publicly to Catbox for anyone with the link. Catbox may keep it indefinitely.",
                     );
                     if response.clicked() {
-                        start_upload = Some(ed.path.clone());
+                        start_upload = Some((ed.path.clone(), crate::catbox::Destination::Catbox));
                     }
+                    let temporary = ui.add_enabled(
+                        !uploading,
+                        egui::Button::new(if uploading { "Uploading…" } else { "Temporary link" }),
+                    );
+                    egui::Popup::menu(&temporary).show(|ui| {
+                        ui.label(RichText::new("Litterbox link expires after").small().color(MUTED));
+                        for retention in crate::catbox::Retention::ALL {
+                            if ui.button(retention.label()).clicked() {
+                                start_upload = Some((
+                                    ed.path.clone(),
+                                    crate::catbox::Destination::Litterbox(retention),
+                                ));
+                                ui.close();
+                            }
+                        }
+                    });
+                    temporary.on_hover_text(
+                        "Upload to Litterbox. The link is public until it expires after the selected duration.",
+                    );
                 }
                 let fav_label = if meta.favorite { "Unfavorite" } else { "Favorite" };
                 if ui.button(fav_label).clicked() {
@@ -1702,15 +1726,15 @@ impl NimbleClipsApp {
             Some(Err(e)) => self.toast(format!("Could not copy: {e:#}. Use Show in folder instead."), true),
             None => {}
         }
-        if let Some(path) = start_upload {
+        if let Some((path, destination)) = start_upload {
             let inserted = self.uploading.lock().unwrap().insert(path.clone());
             if inserted {
-                self.toast("Uploading clip to Catbox…", false);
+                self.toast(format!("Uploading clip to {}…", destination.label()), false);
                 let shared = self.shared.clone();
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
-                    let result = crate::catbox::upload(&path).map_err(|e| format!("{e:#}"));
-                    shared.event(Event::CatboxUploadFinished { path, result });
+                    let result = crate::catbox::upload(&path, destination).map_err(|e| format!("{e:#}"));
+                    shared.event(Event::ShareUploadFinished { path, destination, result });
                     ctx.request_repaint();
                 });
             }

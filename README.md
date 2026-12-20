@@ -26,8 +26,8 @@ them as a clip when you press a hotkey. Runs on **Linux** (X11 and Wayland) and 
   It only links to the download. Pre-releases are optional, and the check can be switched off.
 - **Copy to clipboard:** the Copy button in the clip editor puts the file on the clipboard, so
   you can paste it straight into Discord or another chat.
-- **Share a clip:** upload a clip to Catbox from its editor and copy a share link. Uploads are
-  public to anyone with the link, and Catbox may keep them indefinitely.
+- **Share a clip:** upload from its editor to Catbox for a permanent link or Litterbox for a
+  temporary link (1 hour, 12 hours, 1 day or 3 days). Links are public to anyone who has them.
 - **Low-disk warning:** a banner and a notification appear when free space on the clips drive
   drops below a size you choose (Settings → Storage).
 - **Adaptive menus:** Library, Settings and Log stay at the top. Library filters and settings

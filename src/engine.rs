@@ -43,7 +43,7 @@ pub struct Status {
 
 pub enum Event {
     Saved { path: PathBuf, kind: MediaKind },
-    CatboxUploadFinished { path: PathBuf, result: Result<String, String> },
+    ShareUploadFinished { path: PathBuf, destination: crate::catbox::Destination, result: Result<String, String> },
     Error(String),
     Show,
 }
