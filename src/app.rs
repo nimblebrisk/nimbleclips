@@ -240,6 +240,7 @@ pub struct NimbleClipsApp {
     #[cfg(target_os = "linux")]
     access_result: Arc<Mutex<Option<(bool, Result<(), String>)>>>,
     toasts: Vec<(String, bool, Instant)>,
+    uploading: Arc<Mutex<HashSet<PathBuf>>>,
     update_requested: bool,
     /// Clips ticked in the grid, and where a Shift-click range starts.
     picked: HashSet<PathBuf>,
@@ -317,6 +318,7 @@ impl NimbleClipsApp {
             #[cfg(target_os = "linux")]
             access_result: Default::default(),
             toasts: Vec::new(),
+            uploading: Default::default(),
             update_requested: false,
             picked: HashSet::new(),
             anchor: None,
@@ -436,6 +438,16 @@ impl NimbleClipsApp {
                 Event::Saved { path, kind } => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     self.toast(format!("{} saved: {name}", kind.noun()), false);
+                }
+                Event::CatboxUploadFinished { path, result } => {
+                    self.uploading.lock().unwrap().remove(&path);
+                    match result {
+                        Ok(url) => match util::copy_text_to_clipboard(&url) {
+                            Ok(()) => self.toast("Uploaded to Catbox. Link copied to clipboard.", false),
+                            Err(e) => self.toast(format!("Uploaded to Catbox: {url} (could not copy link: {e:#})"), true),
+                        },
+                        Err(e) => self.toast(format!("Catbox upload failed: {e}"), true),
+                    }
                 }
                 Event::Error(msg) => self.toast(msg, true),
                 Event::Show => {
@@ -1271,6 +1283,7 @@ impl NimbleClipsApp {
         let mut rescan = false;
         let mut replaced = false;
         let mut copied: Option<anyhow::Result<()>> = None;
+        let mut start_upload: Option<PathBuf> = None;
         let mut preview_req: Option<f64> = None;
         let expanded = &mut self.expanded;
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1485,6 +1498,16 @@ impl NimbleClipsApp {
                 if ui.button("Copy").on_hover_text("Copy the file, then paste it into a chat to attach it").clicked() {
                     copied = Some(util::copy_file_to_clipboard(&ed.path));
                 }
+                if ed.kind == MediaKind::Clip {
+                    let uploading = self.uploading.lock().unwrap().contains(&ed.path);
+                    let label = if uploading { "Uploading…" } else { "Upload to Catbox" };
+                    let response = ui.add_enabled(!uploading, egui::Button::new(label)).on_hover_text(
+                        "Uploads this clip publicly to Catbox for anyone with the link. Catbox may keep it indefinitely.",
+                    );
+                    if response.clicked() {
+                        start_upload = Some(ed.path.clone());
+                    }
+                }
                 let fav_label = if meta.favorite { "Unfavorite" } else { "Favorite" };
                 if ui.button(fav_label).clicked() {
                     shared.library.lock().unwrap().update(&ed.path, |m| m.favorite = !m.favorite);
@@ -1678,6 +1701,19 @@ impl NimbleClipsApp {
             Some(Ok(())) => self.toast("Copied. Paste it into a chat to attach it.", false),
             Some(Err(e)) => self.toast(format!("Could not copy: {e:#}. Use Show in folder instead."), true),
             None => {}
+        }
+        if let Some(path) = start_upload {
+            let inserted = self.uploading.lock().unwrap().insert(path.clone());
+            if inserted {
+                self.toast("Uploading clip to Catbox…", false);
+                let shared = self.shared.clone();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let result = crate::catbox::upload(&path).map_err(|e| format!("{e:#}"));
+                    shared.event(Event::CatboxUploadFinished { path, result });
+                    ctx.request_repaint();
+                });
+            }
         }
         if let Some(t) = preview_req {
             self.request_preview(&path, t);

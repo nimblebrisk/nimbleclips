@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+fn clipboard() -> anyhow::Result<std::sync::MutexGuard<'static, Option<arboard::Clipboard>>> {
+    use anyhow::Context;
+    let mut guard = CLIPBOARD.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new().context("this desktop has no clipboard NimbleClips can use")?);
+    }
+    Ok(guard)
+}
+
 pub fn config_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("nimbleclips")
 }
@@ -438,12 +449,15 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
     // Kept for the life of the program: on Linux the clipboard owner has to stay around
     // to hand the file over when somebody pastes.
-    static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
-    let mut guard = CLIPBOARD.lock().unwrap();
-    if guard.is_none() {
-        *guard = Some(arboard::Clipboard::new().context("this desktop has no clipboard NimbleClips can use")?);
-    }
+    let mut guard = clipboard()?;
     guard.as_mut().unwrap().set().file_list(&[path]).context("this desktop doesn't allow copying files")
+}
+
+/// Put plain text on the clipboard, keeping the clipboard owner alive on Linux.
+pub fn copy_text_to_clipboard(text: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut guard = clipboard()?;
+    guard.as_mut().unwrap().set_text(text).context("could not put the link on the clipboard")
 }
 
 pub fn is_wayland() -> bool {

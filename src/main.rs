@@ -7,6 +7,7 @@ mod app;
 #[cfg(windows)]
 mod appid;
 mod appinfo;
+mod catbox;
 mod config;
 mod diag;
 mod engine;
